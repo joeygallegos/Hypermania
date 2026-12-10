@@ -8,7 +8,7 @@
     root.hypermaniaChatHistory = helpers;
   }
 }(typeof globalThis === "object" ? globalThis : this, () => {
-  const HISTORY_MESSAGE_KEYS = new Set(["role", "content", "images", "thinking", "model", "documentIds"]);
+  const HISTORY_MESSAGE_KEYS = new Set(["role", "content", "images", "thinking", "model", "backend", "documentIds"]);
   const MAX_DOCUMENTS_PER_MESSAGE = 16;
   const MAX_DOCUMENT_ID_CHARS = 128;
 
@@ -26,12 +26,14 @@
       || message.documentIds.some((id) => typeof id !== "string" || !id.trim()
         || id !== id.trim() || id.length > MAX_DOCUMENT_ID_CHARS))) return false;
     if (message.thinking !== undefined && (message.role !== "assistant" || typeof message.thinking !== "string")) return false;
+    // Provenance is optional for older chats and valid only on model responses.
+    if (message.backend !== undefined && (message.role !== "assistant" || !["ollama", "llama.cpp"].includes(message.backend))) return false;
     return message.model === undefined
       || (message.role === "assistant" && typeof message.model === "string" && Boolean(message.model.trim()));
   }
 
   function toOllamaMessages(messages, systemInstruction = "") {
-    // Model attribution is local presentation metadata. Rebuild every outbound
+    // Model/backend attribution is local presentation metadata. Rebuild every outbound
     // message so it and any unexpected stored fields never cross into Ollama.
     const outboundMessages = messages.map((message) => {
       const outbound = { role: message.role, content: message.content };

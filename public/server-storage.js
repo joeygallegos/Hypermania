@@ -41,19 +41,53 @@
     pendingSaves.clear();
     cachedOwner = owner;
   }
+  async function mapAttachments(history, documents, transform, savedContext) {
+    const messages = [];
+    for (const [messageIndex, message] of history.entries()) {
+      const next = { ...message };
+      if (message.images) {
+        next.images = [];
+        for (const [imageIndex, image] of message.images.entries()) {
+          next.images.push(await transform(image, `message:${messageIndex}:${imageIndex}`,
+            savedContext?.history[messageIndex]?.images?.[imageIndex]));
+        }
+      }
+      messages.push(next);
+    }
+    const savedDocuments = [];
+    for (const [documentIndex, document] of documents.entries()) {
+      const pages = [];
+      for (const [pageIndex, page] of document.pages.entries()) {
+        pages.push({ ...page, image: await transform(page.image, `document:${documentIndex}:${pageIndex}`,
+          savedContext?.documents[documentIndex]?.pages[pageIndex]?.image) });
+      }
+      savedDocuments.push({ ...document, pages });
+    }
+    return { history: messages, documents: savedDocuments };
+  }
+  async function cacheSavedAttachments(owner, history, documents, record) {
+    useOwner(owner);
+    await mapAttachments(history, documents, (content, position, id) => {
+      if (id && content && record.blobLengths[id] === content.length) {
+        blobCache.set(`${owner}:${position}`, { id, content, hashes: [] });
+      }
+    }, record);
+  }
   async function prepare(owner, history, documents, imported = false) {
     useOwner(owner);
     let sequence = 0;
     const lengths = {};
     const digests = {};
     const uploads = [];
-    async function upload(content) {
+    async function upload(content, position) {
       if (!content) return "";
       if (content.length > MAX_BLOB_CHARS) throw new Error("An attachment exceeds the 64 MiB encoded image limit. No data was truncated.");
-      const key = `${owner}:${sequence++}`;
+      // User images and PDF pages have separate positions. Appending an image
+      // to the next message must not invalidate the existing PDF references.
+      const key = `${owner}:${position}`;
       let cached = blobCache.get(key);
       if (imported || !cached || cached.content !== content) {
-        const id = imported ? `import-${sequence}` : makeId();
+        const id = imported ? `import-${++sequence}` : makeId();
         const hashes = [];
         for (let offset = 0, part = 0; offset < content.length; offset += CHUNK_CHARS, part++) {
           const chunk = content.slice(offset, offset + CHUNK_CHARS);
@@ -71,30 +105,15 @@
       digests[cached.id] = cached.hashes;
       return cached.id;
     }
-    const messages = [];
-    for (const message of history) {
-      const next = { ...message };
-      if (message.images) {
-        next.images = [];
-        for (const image of message.images) next.images.push(await upload(image));
-      }
-      messages.push(next);
-    }
-    const savedDocuments = [];
-    for (const document of documents) {
-      const pages = [];
-      for (const page of document.pages) pages.push({ ...page, image: await upload(page.image) });
-      savedDocuments.push({ ...document, pages });
-    }
-    return { history: messages, documents: savedDocuments, blobLengths: lengths, digests, uploads };
+    const context = await mapAttachments(history, documents, upload);
+    return { ...context, blobLengths: lengths, digests, uploads };
   }
   async function loadConversation(id) {
     useOwner(id);
     const record = await request(`conversations/${id}`);
-    let sequence = 0;
-    async function download(blob) {
+    async function download(blob, position) {
       if (!blob) return "";
-      const key = `${id}:${sequence++}`;
+      const key = `${id}:${position}`;
       const length = record.blobLengths[blob];
       const cached = blobCache.get(key);
       if (cached?.id === blob) return cached.content;
@@ -107,15 +126,42 @@
       blobCache.set(key, { id: blob, content, hashes: [] });
       return content;
     }
-    for (const message of record.history) if (message.images) {
-      const images = [];
-      for (const image of message.images) images.push(await download(image));
-      message.images = images;
-    }
-    for (const document of record.documents) for (const page of document.pages) page.image = await download(page.image);
-    return record;
+    const context = await mapAttachments(record.history, record.documents, download);
+    return { ...record, ...context };
   }
-  async function saveConversation(summary, history, documents, importSource) {
+  async function checkRecoveredRevision(id, revision, receipt = false) {
+    let current;
+    try { current = await request(`conversations/${id}`); }
+    catch (error) { if (error.status !== 404) throw error; }
+    if (current?.summary.revision === revision) return current;
+
+    const error = Object.assign(new Error(current
+      ? "This chat changed in another browser. Copy the response before reloading."
+      : "This chat was deleted in another browser. Copy the response before reloading."), { status: 409 });
+    // A receipt acknowledges a past commit. Its summary is only authoritative
+    // if the conversation still exists at the same revision.
+    if (receipt) error.recoveryConflict = { summary: current?.summary ?? null };
+    throw error;
+  }
+  async function saveConversation(summary, history, documents, importSource, recovery) {
+    if (recovery?.payload) {
+      // Returning the original receipt requires the exact body even when the
+      // previous page lost its acknowledgment after the server committed.
+      useOwner(summary.id);
+      const result = await request(`conversations/${summary.id}`, "PUT", recovery.payload);
+      const current = await checkRecoveredRevision(summary.id, result.revision, true);
+      await cacheSavedAttachments(summary.id, history, documents, current);
+      pendingSaves.delete(summary.id);
+      return current.summary;
+    }
+    // The reload checkpoint contains the original, append-only context. Only
+    // its matching base revision can supply attachment IDs for that context.
+    if (recovery?.resumed && summary.revision > 0 && cachedOwner !== summary.id) {
+      const base = await checkRecoveredRevision(summary.id, summary.revision);
+      // Seed every committed reference before attempting any new uploads. If
+      // an upload fails, a same-page retry can still reuse all existing IDs.
+      await cacheSavedAttachments(summary.id, history, documents, base);
+    }
     const prepared = await prepare(summary.id, history, documents, Boolean(importSource));
     const { digests, uploads, ...context } = prepared;
     const payload = { summary, revision: summary.revision || 0, schemaVersion: 2, ...context };
@@ -134,6 +180,7 @@
       pending = { serialized, payload: { ...payload, mutationId: makeId() } };
       pendingSaves.set(summary.id, pending);
     }
+    await recovery?.checkpoint?.(pending.payload);
     const result = await request(`conversations/${summary.id}`, "PUT", pending.payload);
     pendingSaves.delete(summary.id);
     return result;

@@ -148,6 +148,59 @@ test("explicit page references outrank stronger lexical matches", () => {
   assert.equal(pages[0].explicit, true);
 });
 
+test("text-only PDF follow-ups retain a relevant fact beyond the default excerpt limit", () => {
+  const report = documentFixture();
+  report.pages[0].text = "Evidence is listed in the appendix. " + "Ordinary background information. ".repeat(1000)
+    + "The violet evidence is a 90-day cancellation clause.";
+  const query = "What is the violet evidence?";
+  const history = [
+    { role: "user", content: "Review this", documentIds: [report.id] },
+    { role: "assistant", content: "Ready" },
+    { role: "user", content: query },
+  ];
+  const outbound = buildDocumentMessages({
+    history, documents: [report], query, maxPages: 1, includeImages: false,
+  }).at(-1);
+
+  assert.match(outbound.content, /violet evidence is a 90-day cancellation clause/);
+  assert.ok(outbound.content.endsWith(`${END_REFERENCE}\n\n${query}`));
+  assert.equal("images" in outbound, false);
+  const [selected] = selectDocumentPages({ documents: [report], documentIds: [report.id], query, maxPages: 1 });
+  assert.equal(selected.number, 1);
+  assert.ok(selected.text.length <= 24000);
+});
+
+test("two explicit PDF pages share the default text budget and retain matching passages", () => {
+  const report = documentFixture();
+  report.pages[0].text = "Ordinary background information. ".repeat(1000) + "The delivery deadline is June 1.";
+  report.pages[1].text = "Ordinary background information. ".repeat(1000) + "The approval deadline is July 1.";
+  // Keep the stronger page out of the selected pair so this also guards
+  // the precedence of explicit page references over lexical relevance.
+  report.pages[2].text = "Delivery and approval deadlines, comparison and summary.";
+  const pages = selectDocumentPages({
+    documents: [report], documentIds: [report.id],
+    query: "Compare the delivery and approval deadlines on pages 1 through 2",
+    maxPages: 2,
+  });
+
+  assert.deepEqual(pages.map(({ number, explicit }) => [number, explicit]), [[1, true], [2, true]]);
+  assert.match(pages[0].text, /delivery deadline is June 1/);
+  assert.match(pages[1].text, /approval deadline is July 1/);
+  assert.equal(pages[0].text.length + pages[1].text.length, 24000);
+});
+
+test("unused text budget from a short or image-only page is available to longer pages", () => {
+  const report = documentFixture();
+  report.pages[0].text = "Longer excerpt available here.";
+  report.pages[1].text = "Short";
+  report.pages[2].text = "";
+  const pages = selectDocumentPages({
+    documents: [report], documentIds: [report.id], query: "summarize", maxPages: 3, maxTextChars: 20,
+  });
+  assert.deepEqual(pages.map(({ number, text }) => [number, text]), [[1, "Longer excerpt "], [2, "Short"], [3, ""]]);
+  assert.equal(pages[2].image, "report-image-3");
+});
+
 test("selection has a deterministic source-order fallback when no terms match", () => {
   const pages = selectDocumentPages({
     documents: [documentFixture("a", "A.pdf"), documentFixture("b", "B.pdf")],

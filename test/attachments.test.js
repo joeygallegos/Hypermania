@@ -50,7 +50,7 @@ function harness() {
   }
   for (const id of ["preview", "attachmentTray", "attachmentToggle", "dropzone", "dropLabel", "dropHint",
     "images", "prompt", "model", "thinkMode", "thinkingControl", "status", "send", "newChat", "exportChatDebug", "conversationList",
-    "keepWorking", "stopResponse", "responseNotice", "modelOptions"]) {
+    "keepWorking", "stopResponse", "responseNotice", "modelOptions", "modelReadiness", "modelReadinessText", "retryModels"]) {
     nodes.set(id, new Element());
   }
   nodes.get("attachmentTray").hidden = true;
@@ -58,7 +58,7 @@ function harness() {
   const state = { history: [], images: [], pdfs: [], documents: [], requestInProgress: false, sendLabel: "Send" };
   const errors = [];
   const context = vm.createContext({
-    window: { hypermaniaPreferences: { getSystemInstruction: () => "" } },
+    window: { hypermaniaPreferences: { getSystemInstruction: () => "" }, hypermaniaOllamaErrors: require("../public/ollama-errors") },
     state, document, el: (id) => nodes.get(id), MAX_CONVERSATION_DOCUMENTS: 16,
     makeConversationId: () => "test-id", isPdf: (file) => file.type === "application/pdf",
     fileToDataUrl: async () => "data:image/png;base64,aGVsbG8=",
@@ -166,23 +166,37 @@ test("an image read finishing after Send cannot mutate the pending attachment sn
   assert.equal(state.images.length, 0);
 });
 
-test("mocked send collapses immediately, retains failed files, and clears successful pending files", async () => {
+test("mocked send collapses immediately, retains failed files, and clears successful pending files", { timeout: 2000 }, async () => {
   const { context, nodes, state } = harness();
   Object.assign(state, { history: [], modelInfo: new Map(), threadId: "test" });
   const pending = { id: "doc", pages: [{ number: 1, text: "mock", image: "mock" }] };
   const noOp = () => {};
+  const reservationBodies = [];
+  const cleanupUrls = [];
   Object.assign(context, {
+    AbortSignal, traceHeaders: () => ({}),
+    setTimeout(callback) { callback(); return 0; },
+    fetch: async (url, options) => {
+      if (options.method === "DELETE") { cleanupUrls.push(url); return { ok: true }; }
+      reservationBodies.push(options.body);
+      if (reservationBodies.length === 1) throw new Error("Lost reservation acknowledgment");
+      return { ok: true, json: async () => ({ id: "mock-turn", backend: "ollama" }) };
+    },
     clearError: noOp, historyHasImages: () => false, getThinkPayload: () => undefined,
     scrollMessagesToBottom: noOp,
     supportsVision: () => true, addMessage: () => ({ row: { remove: noOp } }),
     pdfPreparationStatus: () => "Preparing mock PDF…", setAssistantAnswerText: noOp,
     createAssistantMessage: () => ({ answerPre: {}, answerNode: {}, pending: {}, pendingLabel: {}, answerRow: { remove: noOp } }),
-    renderPdf: async () => pending, getContextLength: () => 8192,
+    renderPdf: async () => { assert.equal(state.activeInference.id, "mock-turn"); return pending; }, getContextLength: () => 8192,
     beginGenerationMonitor: noOp, renderGenerationStatus: noOp, stopGenerationMonitor: noOp,
     endGenerationMonitor: () => context.setBusy(false), renderMarkdown: noOp,
     persistCurrentConversationSafely: async () => {}, extractErrorDetails: (error) => error,
   });
-  vm.runInContext(source.slice(source.indexOf("async function sendChat()"), source.indexOf("function attachFileHandling()")), context);
+  vm.runInContext(source.slice(source.indexOf("async function releaseInferenceTurn("), source.indexOf("function attachFileHandling()")), context);
+  // A previous DELETE remains stalled while healthy turn creation proceeds.
+  // Awaiting this cleanup on the send path would prevent the test progressing.
+  state.pendingTurnReleases = new Set(["old-turn"]);
+  state.turnReleaseTasks = new Map([["old-turn", new Promise(() => {})]]);
   await context.ingestFiles([pdf("keep.pdf")]);
   nodes.get("prompt").value = "  preserve this draft  ";
   context.setAttachmentTrayOpen(true);
@@ -192,12 +206,29 @@ test("mocked send collapses immediately, retains failed files, and clears succes
     throw new Error("mock network failure");
   };
   await context.sendChat();
+  state.pendingTurnReleases.delete("old-turn");
+  state.turnReleaseTasks.delete("old-turn");
+  assert.equal(reservationBodies.length, 2);
+  assert.equal(reservationBodies[0], reservationBodies[1], "reservation retries reuse their original ID and configuration revision");
+  assert.equal(cleanupUrls[0], `/api/inference/turns/${JSON.parse(reservationBodies[0]).id}`);
   assert.equal(state.pdfs.length, 1);
   assert.equal(state.history.length, 0);
   assert.equal(state.documents.length, 0);
   assert.equal(nodes.get("prompt").value, "  preserve this draft  ");
   assert.equal(state.requestInProgress, false);
   assert.equal(nodes.get("attachmentToggle").textContent, "Show 1 PDF attached");
+  const normalFetch = context.fetch;
+  context.fetch = async (_url, options) => options.method === "DELETE" ? { ok: true }
+    : { ok: false, status: 409, text: async () => "settings changed" };
+  context.apiResponseError = () => Object.assign(new Error("Refresh models"), { publicMessage: "Refresh models" });
+  vm.runInContext(source.slice(source.indexOf("function renderModelReadiness("), source.indexOf("async function refreshInferenceSettings(")), context);
+  await context.sendChat();
+  assert.equal(state.modelReady, false);
+  assert.equal(nodes.get("modelReadiness").hidden, false);
+  assert.equal(nodes.get("retryModels").hidden, false);
+  assert.equal(nodes.get("prompt").value, "  preserve this draft  ");
+  context.fetch = normalFetch;
+  state.modelReady = true;
   // A confirmed Stop uses the same exact draft/file rollback without treating
   // an intentional cancellation as an error or persisting a partial answer.
   let stopErrors = 0;
@@ -245,6 +276,7 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   for (const suffix of ["\n", ""]) {
     const data = JSON.stringify({ error: sentinel }) + suffix;
     context.fetch = async (url, options) => {
+      if (url === "/api/inference/turns") return { ok: true, json: async () => ({ id: "mock-turn", backend: "ollama" }) };
       if (url === "/api/log") {
         logPayloads.push(JSON.parse(options.body));
         return { ok: true };
@@ -265,12 +297,14 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   context.streamChat = async () => {
     assert.equal(nodes.get("responseNotice").hidden, true);
     assert.equal(nodes.get("responseNotice").textContent, "");
+    state.inferenceBackend = "llama.cpp";
     return { content: "mock answer", thinking: "" };
   };
   await context.sendChat();
   assert.equal(state.pdfs.length, 0);
   assert.equal(state.documents.length, 1);
   assert.equal(state.history.length, 2);
+  assert.equal(state.history[1].backend, "ollama", "response provenance follows the active snapshot, not later settings");
   assert.equal(nodes.get("attachmentTray").hidden, true);
   assert.equal(nodes.get("attachmentToggle").textContent, "+ Attach");
 });

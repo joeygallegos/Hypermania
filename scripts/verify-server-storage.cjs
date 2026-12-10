@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
+const { randomUUID } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const { chromium } = require(process.env.HYPERMANIA_PLAYWRIGHT || "playwright");
@@ -12,16 +13,97 @@ const { openStorage } = require("../storage");
 const root = path.resolve(__dirname, "..");
 const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 
+async function waitForFixture(promise, description) {
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${description}.`)), 15000);
+    });
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function holdSaveAcknowledgment(tab) {
+  const saveRoute = "**/api/storage/conversations/*";
+  const first = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  const replay = Promise.withResolvers();
+  let committed = false;
+  await tab.route(saveRoute, async (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    const payload = route.request().postDataJSON();
+    const response = await route.fetch();
+    if (!committed) {
+      committed = true;
+      first.resolve({ payload, status: response.status() });
+      await released.promise;
+      // The original page has reloaded. Discard its withheld response.
+      await route.abort().catch(() => {});
+    } else {
+      replay.resolve({ payload, status: response.status() });
+      await route.fulfill({ response });
+    }
+  });
+  return {
+    first: first.promise, replay: replay.promise, release: released.resolve,
+    remove: () => tab.unroute(saveRoute),
+  };
+}
+
 (async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "hypermania-browser-"));
   const database = path.join(directory, "test.sqlite");
-  const upstream = http.createServer((req, res) => {
-    req.resume();
-    if (req.url === "/api/tags") res.end(JSON.stringify({ models: [{ name: "synthetic-model" }] }));
-    else if (req.url === "/api/show") res.end(JSON.stringify({ details: { family: "synthetic" }, capabilities: ["completion"] }));
+  const heldReplies = new Map();
+  const modelRequests = new Map();
+  const record = (message) => `${JSON.stringify({ message, done: false })}\n`;
+  const done = `${JSON.stringify({ done: true })}\n`;
+  function holdReply(prompt, firstChunk, lastChunk = "") {
+    let release;
+    const finished = new Promise((resolve) => { release = resolve; });
+    heldReplies.set(prompt, { firstChunk, lastChunk, finished });
+    return release;
+  }
+  const upstream = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {};
+    const prompt = payload.messages?.at(-1)?.content;
+    if (req.url === "/api/chat") {
+      modelRequests.set(prompt, (modelRequests.get(prompt) || 0) + 1);
+      const held = heldReplies.get(prompt);
+      if (held) {
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.write(held.firstChunk);
+        await held.finished;
+        if (!res.destroyed) res.end(held.lastChunk + done);
+        return;
+      }
+      if (prompt === "Recover the answer polishing stage") {
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.end(record({ thinking: "Compare the two alternatives and summarize the result." }) + done);
+        return;
+      }
+    }
+    if (req.url === "/api/chat" && payload.messages?.at(-1)?.content === "Trigger synthetic failure") {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "SYNTHETIC_PRIVATE_ERROR <img src=x onerror=alert(1)> E:\\Models\\draft.gguf" }));
+      return;
+    }
+    if (req.url === "/v1/models") {
+      res.end(JSON.stringify({ data: [{ id: "synthetic-llama", architecture: { input_modalities: ["text"] } }] }));
+    } else if (req.url === "/v1/chat/completions") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: "Synthetic llama.cpp answer." }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+    } else if (req.url === "/api/tags") res.end(JSON.stringify({ models: [{ name: "synthetic-model" }] }));
+    else if (req.url === "/api/show") res.end(JSON.stringify({ details: { family: "synthetic" }, capabilities: ["completion", "vision"] }));
     else {
       res.writeHead(200, { "Content-Type": "application/x-ndjson" });
-      res.end(`${JSON.stringify({ message: { role: "assistant", content: "Synthetic saved answer." }, done: false })}\n${JSON.stringify({ done: true })}\n`);
+      const content = payload.messages?.at(-1)?.content === "Check currency formatting"
+        ? '1. **The "Dining Cap":** Redirect the saved $400+ directly to your Fidelity card. This one move covers your entire extra $200 payoff goal and more.\n\nMath check: $55 / 2$.'
+        : "Synthetic saved answer.";
+      res.end(`${JSON.stringify({ message: { role: "assistant", content }, done: false })}\n${JSON.stringify({ done: true })}\n`);
     }
   });
   let child, browser;
@@ -32,7 +114,7 @@ const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1"
     await new Promise((resolve) => portProbe.close(resolve));
     const base = `http://127.0.0.1:${port}`;
     child = spawn(process.execPath, ["server.js"], { cwd: root, env: { ...process.env,
-      PORT: String(port), OLLAMA_BASE: `http://127.0.0.1:${upstreamPort}`,
+      PORT: String(port), OLLAMA_BASE: `http://127.0.0.1:${upstreamPort}`, LLAMA_CPP_BASE: `http://127.0.0.1:${upstreamPort}`,
       HYPERMANIA_DATA_FILE: database, HYPERMANIA_LOG_FILE: path.join(directory, "test.log"), HYPERMANIA_ORIGIN: "",
     }, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
@@ -48,8 +130,10 @@ const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1"
     const second = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await first.newPage();
     const mobile = await second.newPage();
+    mobile.on("dialog", (dialog) => dialog.accept());
     const errors = [];
-    for (const tab of [page, mobile]) tab.on("pageerror", (error) => errors.push(error.message));
+    const trackErrors = (tab) => tab.on("pageerror", (error) => errors.push(error.message));
+    [page, mobile].forEach(trackErrors);
     await page.goto(base);
     await page.locator("#prompt").fill("Synthetic question");
     await page.locator("#send").click();
@@ -57,6 +141,305 @@ const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1"
     await mobile.goto(base);
     await mobile.waitForFunction(() => document.querySelector("#messages").textContent.includes("Synthetic saved answer."));
     console.log("PASS: real chat save and second-browser/mobile reload");
+    await page.locator("#prompt").fill("Check currency formatting");
+    await page.locator("#send").click();
+    await page.waitForFunction(() => !document.querySelector("#prompt").disabled
+      && document.querySelector("#messages").textContent.includes("entire extra $200 payoff goal and more."));
+    assert.match(await page.locator("#messages").textContent(), /saved \$400\+ directly to your Fidelity card/);
+    assert.equal(await page.locator("#messages .katex").count(), 1, "only the intentional formula should render as math");
+    console.log("PASS: financial prose retains currency/spaces alongside a correctly rendered formula");
+
+    await page.locator("#prompt").fill("Trigger synthetic failure");
+    await page.locator("#send").click();
+    await page.waitForFunction(() => document.querySelector("#errorMessage").textContent === "Ollama returned a 500 error.");
+    const detail = page.locator(".ollama-error-details");
+    assert.equal(await detail.evaluate((node) => node.open), false);
+    await detail.locator("summary").click();
+    assert.match(await detail.locator("pre").textContent(), /SYNTHETIC_PRIVATE_ERROR <img/);
+    assert.equal(await detail.locator("img").count(), 0);
+    assert.equal(await page.locator("#prompt").inputValue(), "Trigger synthetic failure");
+    assert.doesNotMatch(fs.readFileSync(path.join(directory, "test.log"), "utf8"), /SYNTHETIC_PRIVATE_ERROR/);
+    await page.locator("#prompt").fill("");
+    await page.locator("#newChat").click();
+    assert.equal(await detail.evaluate((node) => node.hidden), true);
+    assert.equal(await detail.locator("pre").textContent(), "");
+    console.log("PASS: specific Ollama failure headline, collapsed literal details, retained draft, clear/reset, and no private error in logs");
+    await mobile.locator("#prompt").fill("Trigger synthetic failure");
+    await mobile.locator("#send").click();
+    await mobile.waitForFunction(() => document.querySelector("#errorMessage").textContent === "Ollama returned a 500 error.");
+    await mobile.locator(".ollama-error-details summary").click();
+    assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+    assert.match(await mobile.locator(".ollama-error-details pre").textContent(), /SYNTHETIC_PRIVATE_ERROR/);
+    // Opening the diagnostics must leave recovery and Send reachable even on a short phone viewport.
+    for (const height of [844, 600]) {
+      await mobile.setViewportSize({ width: 390, height });
+      // The browser dispatches viewport resize asynchronously. Measure after the
+      // app has applied its height calculation and the browser has laid it out.
+      await mobile.waitForFunction((expected) => window.innerHeight === expected
+        && document.body.style.getPropertyValue("--chat-viewport-height") === `${expected}px`, height);
+      for (const selector of [".error-retry", ".error-copy-reference", "#send"]) {
+        const control = mobile.locator(selector);
+        const bounds = await control.boundingBox();
+        assert.ok(bounds && bounds.y >= 0 && bounds.y + bounds.height <= height,
+          `${selector} is off-screen at 390 × ${height}: ${JSON.stringify(bounds)}`);
+      }
+    }
+    await mobile.setViewportSize({ width: 390, height: 844 });
+    await mobile.locator("#prompt").fill("");
+    console.log("PASS: mobile diagnostics keep retry, copy reference, and Send visible at both viewport heights");
+
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("#messages").textContent.includes("Synthetic saved answer."));
+    const settings = await first.newPage();
+    trackErrors(settings);
+    await settings.goto(`${base}/settings.html`);
+    const changeBackend = async (backend) => {
+      await settings.locator("#inferenceBackend").selectOption(backend);
+      const acknowledgment = settings.waitForResponse((response) => response.url().endsWith("/api/inference/config")
+        && response.request().method() === "PUT" && response.ok());
+      await settings.locator("#saveOllamaBase").click();
+      await acknowledgment;
+    };
+    await page.locator("#prompt").fill("Keep this draft through a backend switch");
+    // Reproduce a background tab that missed the Settings change. All jobs and
+    // discovery requests still go to the real isolated Hypermania server.
+    const oldConfig = await (await page.request.get(`${base}/api/inference/config`, {
+      headers: { "X-Hypermania-Storage": "1" },
+    })).json();
+    await page.route("**/api/inference/config", (route) => route.fulfill({ json: oldConfig }));
+    await changeBackend("llama.cpp");
+    await page.locator("#send").click();
+    await page.locator("#retryModels").waitFor({ state: "visible" });
+    await page.locator(".error-retry").waitFor({ state: "hidden" });
+    await page.unroute("**/api/inference/config");
+    await page.locator("#retryModels").click();
+    await page.waitForFunction(() => document.querySelector("#model").value === "synthetic-llama"
+      && document.querySelector("#errorBox").hidden && !document.querySelector("#send").disabled);
+    assert.equal(await page.locator("#prompt").inputValue(), "Keep this draft through a backend switch");
+    assert.doesNotMatch(await page.locator("#messages").textContent(), /Synthetic llama\.cpp answer/);
+    await page.locator("#send").click();
+    await page.waitForFunction(() => document.querySelector("#messages").textContent.includes("Synthetic llama.cpp answer.")
+      && !document.querySelector("#prompt").disabled);
+    assert.match(await page.locator("#messages").textContent(), /Model: synthetic-llama · llama\.cpp/);
+    await changeBackend("ollama");
+    await settings.close();
+    console.log("PASS: stale backend recovers with one action and preserves the draft until explicitly sent");
+
+    await Promise.all([page.reload(), mobile.reload()]);
+    for (const tab of [page, mobile]) {
+      await tab.waitForFunction(() => document.querySelector("#messages").textContent.includes("Synthetic llama.cpp answer.")
+        && document.querySelector("#model").value === "synthetic-model");
+    }
+    await mobile.locator("#prompt").fill("Save the newer chat revision");
+    const newerSave = mobile.waitForResponse((response) => response.url().includes("/api/storage/conversations/")
+      && response.request().method() === "PUT" && response.ok());
+    await mobile.locator("#send").click();
+    await newerSave;
+    await page.locator("#prompt").fill("Send from the older chat revision");
+    await page.locator("#send").click();
+    await page.waitForFunction(() => document.querySelector("#errorMessage").textContent.includes("could not be saved"));
+    assert.match(await page.locator("#messages").textContent(), /Send from the older chat revision/);
+    assert.match(await page.locator("#messages").textContent(), /Synthetic saved answer\.$/);
+    assert.equal(await page.locator("#retrySave").isVisible(), true);
+    await mobile.reload();
+    await mobile.waitForFunction(() => document.querySelector("#messages").textContent.includes("Save the newer chat revision"));
+    assert.doesNotMatch(await mobile.locator("#messages").textContent(), /Send from the older chat revision/);
+    console.log("PASS: stale chat save preserves the local answer and cannot overwrite the newer revision");
+
+    const recoveredPrompt = "Keep streaming across a tab reload";
+    const finishStreaming = holdReply(recoveredPrompt, record({ content: "Recovered partial." }), record({ content: " Final suffix." }));
+    await mobile.locator("#prompt").fill(recoveredPrompt);
+    await mobile.locator("#send").click();
+    await mobile.getByText("Recovered partial.", { exact: true }).waitFor();
+    // The same browser event guards tab closure and reload. Check the guard
+    // directly, then let the browser accept the reload and verify recovery.
+    assert.ok(await mobile.evaluate(() => {
+      const event = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(event);
+      return event.defaultPrevented;
+    }));
+    await mobile.reload();
+    await mobile.getByText("Recovered partial.", { exact: true }).waitFor();
+    await mobile.locator("#stopResponse").waitFor({ state: "visible" });
+    assert.equal(modelRequests.get(recoveredPrompt), 1);
+    finishStreaming();
+    await mobile.getByText("Recovered partial. Final suffix.", { exact: true }).waitFor();
+    await mobile.waitForFunction(() => !document.querySelector("#prompt").disabled);
+    await mobile.reload();
+    await mobile.getByText("Recovered partial. Final suffix.", { exact: true }).waitFor();
+    assert.equal(await mobile.getByText(recoveredPrompt, { exact: true }).count(), 1);
+    assert.equal(await mobile.getByText("Recovered partial. Final suffix.", { exact: true }).count(), 1);
+    assert.equal(modelRequests.get(recoveredPrompt), 1);
+    console.log("PASS: closing an active tab warns; accepting reload recovers and saves the same job once");
+
+    const polishPrompt = "Recover the answer polishing stage";
+    const polishRequest = `Write the final answer only for this request. Keep it concise and polished.\n\nUser request:\n${polishPrompt}`;
+    const finishPolishing = holdReply(polishRequest, record({ content: "Recovered polished answer." }));
+    const polishStarted = mobile.waitForResponse((response) => {
+      const request = response.request();
+      return request.method() === "POST" && request.url().endsWith("/api/chat/jobs")
+        && request.postDataJSON().messages.at(-1).content === polishRequest && response.ok();
+    });
+    await mobile.locator("#prompt").fill(polishPrompt);
+    await mobile.locator("#send").click();
+    const { id: polishJobId } = await (await polishStarted).json();
+    const resumedPolish = mobile.waitForResponse((response) => response.request().method() === "GET"
+      && response.url().includes(`/api/chat/jobs/${polishJobId}?offset=0`) && response.ok());
+    await mobile.reload();
+    await resumedPolish;
+    finishPolishing();
+    await mobile.getByText("Recovered polished answer.", { exact: true }).waitFor();
+    await mobile.waitForFunction(() => !document.querySelector("#prompt").disabled);
+    assert.equal(modelRequests.get(polishPrompt), 1);
+    assert.equal(modelRequests.get(polishRequest), 1);
+    console.log("PASS: reload during polishing resumes the follow-up job without restarting either generation stage");
+
+    const stopPrompt = "  Stop the recovered image request  ";
+    const finishStopped = holdReply(stopPrompt.trim(), record({ content: "Discard this provisional answer." }));
+    const imageFixture = {
+      name: "recovery-fixture.png", mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA3sAAAAASUVORK5CYII=", "base64"),
+    };
+    await mobile.locator("#images").setInputFiles(imageFixture);
+    await mobile.locator("#attachmentToggle").filter({ hasText: "Show 1 image attached" }).waitFor();
+    await mobile.locator("#prompt").fill(stopPrompt);
+    await mobile.locator("#send").click();
+    await mobile.getByText("Discard this provisional answer.", { exact: true }).waitFor();
+    await mobile.reload();
+    await mobile.getByText("Discard this provisional answer.", { exact: true }).waitFor();
+    await mobile.locator("#stopResponse").click();
+    await mobile.locator("#responseNotice").filter({ hasText: "Stopped. Your message and attachments are ready to send again." }).waitFor();
+    assert.equal(await mobile.locator("#prompt").inputValue(), stopPrompt);
+    assert.match(await mobile.locator("#attachmentToggle").textContent(), /1 image attached/);
+    assert.equal(await mobile.getByText("Discard this provisional answer.", { exact: true }).count(), 0);
+    assert.equal(modelRequests.get(stopPrompt.trim()), 1);
+    finishStopped();
+    // Start the next check with the same saved conversation and no pending image.
+    await mobile.reload();
+    await mobile.getByText("Recovered partial. Final suffix.", { exact: true }).waitFor();
+    console.log("PASS: Stop after reload restores the exact draft and its image without saving partial output");
+
+    const savingPrompt = "Reload after the database commits";
+    const saving = await holdSaveAcknowledgment(mobile);
+    await mobile.locator("#images").setInputFiles(imageFixture);
+    await mobile.locator("#attachmentToggle").filter({ hasText: "Show 1 image attached" }).waitFor();
+    await mobile.locator("#prompt").fill(savingPrompt);
+    await mobile.locator("#send").click();
+    const committed = await waitForFixture(saving.first, "the first server commit");
+    assert.equal(committed.status, 200);
+    await mobile.reload();
+    saving.release();
+    const replay = await waitForFixture(saving.replay, "the save replay after reload");
+    assert.deepEqual(replay.payload, committed.payload);
+    assert.equal(replay.status, 200);
+    assert.equal(Object.keys(replay.payload.blobLengths).length, 1, "the mutation reuses the original stored image");
+    await mobile.waitForFunction(() => !document.querySelector("#prompt").disabled);
+    assert.equal(modelRequests.get(savingPrompt), 1);
+    assert.equal(await mobile.getByText(savingPrompt).count(), 1);
+    await saving.remove();
+    console.log("PASS: reload during save replays the original mutation and acknowledges the existing commit");
+
+    const followUp = "Recover a text-only follow-up with a previously saved image";
+    const finishFollowUp = holdReply(followUp, record({ content: "Attachment follow-up answered." }));
+    const redundantUploads = [];
+    const checkUploads = (request) => {
+      if (request.method() === "PUT" && request.url().includes("/api/storage/chunks/")) redundantUploads.push(request.url());
+    };
+    mobile.on("request", checkUploads);
+    await mobile.locator("#prompt").fill(followUp);
+    await mobile.locator("#send").click();
+    await mobile.getByText("Attachment follow-up answered.", { exact: true }).waitFor();
+    await mobile.reload();
+    await mobile.getByText("Attachment follow-up answered.", { exact: true }).waitFor();
+    const followUpSaved = mobile.waitForResponse((response) => response.url().includes("/api/storage/conversations/")
+      && response.request().method() === "PUT" && response.ok());
+    finishFollowUp();
+    await followUpSaved;
+    await mobile.waitForFunction(() => !document.querySelector("#prompt").disabled);
+    mobile.off("request", checkUploads);
+    assert.deepEqual(redundantUploads, []);
+    console.log("PASS: a recovered text-only follow-up reuses the saved image without uploads");
+
+    const expiredPrompt = "  Restore the draft when the retained job is gone  ";
+    const finishExpired = holdReply(expiredPrompt.trim(), record({ content: "Output from the expired fixture." }));
+    await mobile.locator("#prompt").fill(expiredPrompt);
+    await mobile.locator("#send").click();
+    await mobile.getByText("Output from the expired fixture.", { exact: true }).waitFor();
+    const jobRoute = /\/api\/chat\/jobs\/[^/?]+\?offset=/;
+    await mobile.route(jobRoute, (route) => route.fulfill({ status: 404, json: { error: "This response is no longer available." } }));
+    await mobile.reload();
+    // Wait for discovery before checking the error. Earlier versions briefly
+    // displayed the right banner, then cleared it as if discovery had failed.
+    await mobile.waitForFunction(() => document.querySelector("#modelReadiness").hidden
+      && document.querySelector("#model").value === "synthetic-model" && !document.querySelector("#prompt").disabled);
+    await mobile.getByText("The response could not be completed.", { exact: true }).waitFor();
+    assert.equal(await mobile.locator("#prompt").inputValue(), expiredPrompt);
+    assert.match(await mobile.locator("#errorHint").textContent(), /no longer available/);
+    const retry = mobile.getByRole("button", { name: "Retry request" });
+    await retry.waitFor();
+    assert.equal(await retry.isEnabled(), true);
+    assert.equal(modelRequests.get(expiredPrompt.trim()), 1);
+    await mobile.unroute(jobRoute);
+    finishExpired();
+    await mobile.locator("#prompt").fill("");
+    console.log("PASS: a missing retained job restores the draft and never generates another response automatically");
+
+    const recoveryTab = await first.newPage();
+    recoveryTab.on("dialog", (dialog) => dialog.accept());
+    trackErrors(recoveryTab);
+    const storageHeaders = { "X-Hypermania-Storage": "1", "Content-Type": "application/json" };
+    for (const action of ["deleted", "updated"]) {
+      await recoveryTab.goto(base);
+      await recoveryTab.waitForFunction(() => document.querySelector("#model").value === "synthetic-model"
+        && !document.querySelector("#prompt").disabled);
+      await recoveryTab.locator("#newChat").click();
+      const prompt = `A chat ${action} after saving`;
+      const awaitingReceipt = await holdSaveAcknowledgment(recoveryTab);
+      await recoveryTab.locator("#prompt").fill(prompt);
+      await recoveryTab.locator("#send").click();
+      const initial = await waitForFixture(awaitingReceipt.first, `the commit of the ${action} chat`);
+      assert.equal(initial.status, 200);
+      const { id } = initial.payload.summary;
+      const conversationUrl = `${base}/api/storage/conversations/${id}`;
+      const saved = await (await mobile.request.get(conversationUrl, { headers: storageHeaders })).json();
+      const deleteSaved = (revision) => mobile.request.delete(conversationUrl, {
+        headers: storageHeaders, data: { revision, mutationId: randomUUID() },
+      });
+      const latestTitle = "Latest title from the other browser";
+      if (action === "deleted") {
+        assert.equal((await deleteSaved(saved.summary.revision)).status(), 200);
+      } else {
+        const { summary, schemaVersion, history, documents, blobLengths } = saved;
+        const updated = await mobile.request.put(conversationUrl, {
+          headers: storageHeaders,
+          data: { summary: { ...summary, title: latestTitle }, revision: summary.revision, schemaVersion,
+            history: [...history, { role: "user", content: "Newer saved turn" }], documents, blobLengths,
+            mutationId: randomUUID() },
+        });
+        assert.equal(updated.status(), 200);
+      }
+      await recoveryTab.reload();
+      awaitingReceipt.release();
+      const oldReceipt = await waitForFixture(awaitingReceipt.replay, `the receipt for the ${action} chat`);
+      assert.deepEqual(oldReceipt.payload, initial.payload);
+      assert.equal(oldReceipt.status, 200, "the historical receipt remains an idempotent success");
+      await recoveryTab.getByText(action === "deleted"
+        ? "This chat was deleted after this response was saved." : "This chat changed after this response was saved.").waitFor();
+      await recoveryTab.waitForFunction(() => !document.querySelector("#prompt").disabled);
+      assert.match(await recoveryTab.locator("#messages").textContent(), new RegExp(prompt));
+      assert.match(await recoveryTab.locator("#activeChatTitle").textContent(), /local copy/);
+      assert.equal(await recoveryTab.locator("#retrySave").isVisible(), false);
+      assert.equal(await recoveryTab.locator("#send").isEnabled(), false);
+      assert.equal(await recoveryTab.locator(".conversation-open").filter({ hasText: prompt }).count(), 0);
+      assert.equal(modelRequests.get(prompt), 1);
+      await awaitingReceipt.remove();
+      if (action === "updated") {
+        assert.equal(await recoveryTab.locator(".conversation-open").filter({ hasText: latestTitle }).count(), 1);
+        assert.equal((await deleteSaved(saved.summary.revision + 1)).status(), 200);
+      }
+    }
+    await recoveryTab.close();
+    console.log("PASS: save replay preserves the local answer and respects a chat deleted or updated elsewhere");
 
     await page.goto(`${base}/prompts.html`);
     await page.waitForFunction(() => Boolean(window.hypermaniaPromptsReady));
@@ -75,7 +458,6 @@ const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1"
     await mobile.locator("#savedPromptForm button[type=submit]").click();
     await mobile.waitForFunction(() => document.querySelector("#savedPromptsStatus").textContent.includes("another browser"));
     assert.equal(await mobile.locator("#savedPromptContent").inputValue(), "Stale edit");
-    mobile.on("dialog", (dialog) => dialog.accept());
     await mobile.locator("#reloadSavedPrompts").click();
     await mobile.locator("#savedPromptList button").click();
     await mobile.locator("#savedPromptContent").fill("Stale edit");

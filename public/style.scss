@@ -1807,7 +1807,17 @@ button.secondary {
     background: var(--panel-strong);
     line-height: 1.6;
   }
-  .error-box { max-height: min(180px, 25dvh); overflow: auto; flex: 0 0 auto; }
+  .error-box { flex: 0 0 auto; }
+  .error-box .error-actions button { flex-basis: 125px; padding-inline: 8px; }
+  // Headline and actions stay outside this scroll area, including when upstream
+  // details are expanded. A long diagnostic cannot displace the recovery action.
+  .error-explanation { max-height: min(180px, 25dvh); overflow: auto; }
+  // In a short window, recovery and the composer take priority over the
+  // transcript's usual minimum height. Its content remains scrollable.
+  .error-box:not([hidden]) + .conversation-viewport {
+    min-height: 0;
+    .messages { min-height: 0; }
+  }
   .jump-to-latest { position: absolute; right: 12px; bottom: 12px; z-index: 2; }
 
   &.reading-mode {
@@ -1818,6 +1828,11 @@ button.secondary {
     .chat-hero { grid-template-columns: minmax(0, 1fr) auto auto; padding-block: 2px; }
     .chat-hero .header-navigation { justify-self: start; }
   }
+}
+
+@media (min-width: 1440px) {
+  // Let both message roles use wide monitors while retaining their alignment gap.
+  .chat-page .message-bubble { max-width: min(1200px, 84%); }
 }
 
 #historyDialog {
@@ -1913,4 +1928,11 @@ button.secondary {
   overflow-x: auto;
   overflow-y: hidden;
   padding-block: 0.2rem;
+}
+
+// Upstream diagnostics are literal text and must fit narrow/mobile error banners.
+.ollama-error-details {
+  min-width: 0;
+  summary { cursor: pointer; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.84rem; }
 }

@@ -92,13 +92,14 @@
         <div id="status" class="visually-hidden" aria-live="polite"></div>
         <div id="modelReadiness" class="model-readiness" role="status">
           <span id="modelReadinessText">Loading models…</span>
-          <button id="retryModels" class="secondary" type="button" hidden>Retry</button>
+          <button id="retryModels" class="secondary" type="button" hidden>Refresh models</button>
           <a href="/settings.html" target="_blank" rel="noopener">Settings<span class="visually-hidden"> (opens in a new tab)</span></a>
         </div>
         <div id="errorBox" class="error-box" hidden>
-          <strong>Error</strong>
-          <p id="errorMessage"></p>
-          <div id="errorHint" class="error-hint"></div>
+          <strong id="errorMessage"></strong>
+          <div class="error-explanation">
+            <div id="errorHint" class="error-hint"></div>
+          </div>
         </div>
         <div class="conversation-viewport">
           <div id="messages" class="messages" aria-live="polite"></div>
@@ -150,6 +151,8 @@
   <script src="/document-context.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/math-renderer.js"></script>
+  <script src="/ollama-errors.js"></script>
+  <script src="/chat-recovery.js"></script>
   <script src="/app.js"></script>
 </body>
 

@@ -46,7 +46,12 @@
     // signals math when followed by a number, group, TeX command, or variable.
     const hasDivision = /\/\s*(?:\d|\(|\\[A-Za-z]+|[A-Za-z](?![A-Za-z]))/.test(candidate);
     const hasMathSyntax = /\\[A-Za-z]+|[=+*^_{}]|\s[-]\s|[×÷≤≥≠]/.test(candidate) || hasDivision;
-    return !startsLikeCurrency || hasMathSyntax;
+    // A monetary suffix such as "$400+" must not turn the prose before the next
+    // amount into math. Ignore TeX commands/simple arguments when checking for
+    // prose, preserving formulas with \text{hours} or nested \mathbf{...}.
+    const outsideTex = candidate.replace(/\\[A-Za-z]+(?:\s*\{[^{}]*\})?/g, "");
+    const hasProse = /\b[A-Za-z]{2,}\b/.test(outsideTex);
+    return !startsLikeCurrency || (hasMathSyntax && !hasProse);
   }
 
   function splitMathSegments(source) {
@@ -84,7 +89,9 @@
       }
 
       const value = source.slice(contentStart, closeIndex);
-      if (delimiter.currencyAware && !shouldRenderDollarMath(value)) {
+      // In "$400 + $200", the second dollar starts another amount rather than
+      // closing an inline formula. Explicit TeX delimiters remain unambiguous.
+      if (delimiter.currencyAware && (/\d/.test(source[closeIndex + 1] || "") || !shouldRenderDollarMath(value))) {
         index += delimiter.left.length;
         continue;
       }

@@ -6,8 +6,11 @@
   "scripts": {
     "build:styles": "sass public/style.scss public/style.css --style=expanded",
     "test": "node --test",
+    "test:browser": "node scripts/verify-server-storage.cjs",
     "test:surface": "node --test logging-config.test.js surface-contract.test.js",
     "watch:styles": "sass --watch public/style.scss:public/style.css",
+    "check:permissions": "node scripts/check-permissions.cjs",
+    "prestart": "node scripts/check-node.cjs && npm run check:permissions",
     "start": "npm run build:styles && node server.js"
   },
   "devDependencies": {

@@ -1,6 +1,6 @@
 # Hypermania
 
-A focused, local-first chat interface for [Ollama](https://ollama.com). Hypermania streams responses as they arrive, renders completed answers as Markdown, and supports image prompts with vision-capable models.
+A focused, local-first chat interface for [Ollama](https://ollama.com) and [llama.cpp](https://github.com/ggml-org/llama.cpp). Hypermania streams responses as they arrive, renders completed answers as Markdown, and supports image prompts with vision-capable models.
 
 ## Highlights
 
@@ -31,6 +31,23 @@ Then open [http://localhost:3111](http://localhost:3111). By default, Hypermania
 
 > KaTeX is the sole production npm dependency and is served locally for math rendering. Sass is installed as a development dependency to compile the stylesheet before startup.
 
+## Runtime upgrade troubleshooting
+
+`npm start` checks the Node version before compiling styles. Hypermania requires Node 24.14.1 or newer for server-local SQLite. Node 18 can fail earlier with `ERR_REQUIRE_ESM` in Sass/Chokidar because the locked stylesheet tools also require a newer runtime. Upgrading only the stylesheet packages does not make SQLite work on Node 18.
+
+If you already use nvm on the server, switch the project shell and reinstall the exact locked dependencies:
+
+```bash
+cd /opt/joey/Hypermania
+nvm install 24.14.1
+nvm use 24.14.1
+node --version
+npm ci --include=dev
+npm start
+```
+
+Without nvm, install Node 24.14.1 or newer using your server's Node installation method, then verify `node --version` in the same shell before running `npm ci --include=dev` and `npm start`. Keep `data/` intact. If systemd launches Hypermania, its `ExecStart` uses the absolute Node path selected at installation; update/re-run the service installer with the new runtime rather than assuming an interactive shell switch updates the service.
+
 ## Configuration
 
 Hypermania reads these environment variables at startup:
@@ -39,6 +56,7 @@ Hypermania reads these environment variables at startup:
 | --- | --- | --- |
 | `PORT` | `3111` | Port for the Hypermania web server. |
 | `OLLAMA_BASE` | `http://127.0.0.1:11434` | Base URL of the Ollama server. |
+| `LLAMA_CPP_BASE` | `http://127.0.0.1:8080` | Base URL of llama-server; used when the saved backend is llama.cpp. |
 | `HYPERMANIA_DATA_FILE` | `<project>/data/hypermania.sqlite` | Absolute SQLite path; must remain outside static asset directories. Use a temporary path for test instances. |
 | `HYPERMANIA_ORIGIN` | Request origin | Exact public origin, such as `https://chat.example.com`, required when a reverse proxy terminates TLS. No trailing slash; forwarded headers are not trusted. |
 | `HYPERMANIA_LOG_FILE` | `<project>/hypermania.log` | Absolute path for the diagnostic log. Use a separate path for test or service instances. |
@@ -57,30 +75,55 @@ $env:OLLAMA_BASE = "http://192.168.1.50:11434"
 npm start
 ```
 
-You can also change the active endpoint from the **Settings** page using a hostname or IP address, such as `http://ollama.lan:11434`. That change takes effect immediately, but resets when Hypermania restarts. Set `OLLAMA_BASE` in your shell or Linux service environment file to make it persistent.
+Open **Settings → Connection** to choose **Ollama** or **llama.cpp**, edit their separate endpoint URLs, and select **Save connection**. Both endpoints are retained when switching backends; hostnames and IP addresses are supported, such as `http://ollama.lan:11434`. Changes take effect for subsequent user turns and persist in SQLite across restarts. An active turn retains its original backend, endpoint, model, and capabilities through retries and polishing. Inference configuration is separate from response preferences. Saved configuration takes precedence over both endpoint environment variables; those variables supply defaults only before the first save. Conflicting edits preserve all connection fields: use **Reload connection** to read the latest saved settings before reapplying your change. Edits typed during a pending save or reload are preserved, and leaving unsaved connection changes triggers the browser leave-page warning. A saved endpoint does not guarantee the model server is reachable; use **Refresh models** in Settings to verify it. Returning to chat checks the configuration revision and refreshes models when needed, preserving your draft and any still-available selection. Refreshes during a running turn are deferred until it finishes. If a send detects another configuration change, the chat exposes one **Refresh models** action so you can refresh without reloading the page.
+
+Inference configuration uses `GET`/`PUT /api/inference/config`. Send `X-Hypermania-Storage: 1`; PUT requires JSON `{ revision, mutationId, value: { backend, ollamaBase, llamaCppBase } }`, where backend is `"ollama"` or `"llama.cpp"`. Use the revision returned by GET and a unique mutation ID; an identical retry is safe. Endpoint mutations require a loopback connection and same-origin access, and ignore forwarded client addresses. Open Settings through `localhost`, `127.0.0.1`, or `[::1]`; hostname aliases require an explicit `HYPERMANIA_ORIGIN` to establish trust. The legacy `/api/ollama/config` GET/POST route retains its body/response shape, now saves durably, and shares revision tracking. It also requires same-origin JSON mutations. Both endpoints reject credentials, paths, queries, and fragments in base URLs. If configuration storage is unavailable, inference fails visibly instead of falling back to a potentially different endpoint; check storage and endpoint environment defaults, then restart. Ollama remains the default. Installation/version verification and GPU benchmarking remain pending.
+
+## llama.cpp setup
+
+Run an existing `llama-server` with a supported chat template on `127.0.0.1:8080`. Context capacity belongs to llama-server (`--ctx-size`); Hypermania does not translate Ollama's `num_ctx`. Image uploads require a loaded multimodal model/projector and reported vision support. Current model metadata is read from `/v1/models`; older single-model servers can report vision through `/props`. Unknown vision capability is treated as unsupported. See the [official llama-server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) for server options.
+
+You can select llama.cpp in Settings, or use the local configuration API. With Hypermania running, this PowerShell example preserves the other configuration fields:
+
+```powershell
+$headers = @{ "X-Hypermania-Storage" = "1" }
+$config = Invoke-RestMethod http://localhost:3111/api/inference/config -Headers $headers
+$config.value.backend = "llama.cpp"
+$config.value.llamaCppBase = "http://127.0.0.1:8080"
+$payload = @{ revision = $config.revision; mutationId = [guid]::NewGuid().ToString(); value = $config.value } | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://localhost:3111/api/inference/config -Method Put -Headers $headers -ContentType "application/json" -Body $payload
+```
+
+Return focus to chat afterward to refresh the changed configuration. To switch back, fetch the latest configuration and save `backend = "ollama"`. Changing a backend while a turn is active affects later sends; there is no automatic failover. Model server errors, malformed SSE, and streams missing completion markers fail visibly. Reasoning returned in `reasoning_content` streams through the existing Thinking display. Named thinking levels are not advertised for llama.cpp in this phase; polishing requests disable reasoning with `reasoning_effort: "none"`. llama.cpp HTTP errors show the backend and status without exposing raw upstream error bodies.
+
+For API clients, `GET /api/inference/models` and `POST /api/inference/model` (JSON `{ model }`) read the active backend. Create a turn using `POST /api/inference/turns` with `{ id: <UUID string>, model, revision: <configuration revision> }`, then include the returned `turnId` in every `/api/chat/jobs` request for that send. The response ID is the same UUID supplied as `id`; use it as `turnId`. Repeating an identical reservation recovers its snapshot, and job creation remains idempotent through `jobId`. Release the reservation with `DELETE /api/inference/turns/<id>` after the complete turn. The browser retries ambiguous reservation/cleanup failures and queues unconfirmed cleanup for a background retry on its next send. A stalled cleanup does not block new generation, and concurrent cleanup attempts for the same turn share one request. Up to 50 reservations are retained; abandoned inactive reservations expire after six hours. Active jobs protect their reservation; released snapshots do not remove retained job output. Server restart clears both in-memory reservations and jobs. Legacy `/api/ollama/*` discovery and `/api/chat` direct proxy routes still address Ollama; llama.cpp generation uses the retained-job path with a turn ID.
 
 ## Using Hypermania
 
-- Hypermania reads installed models and capabilities directly from Ollama. Open the compact model summary in the conversation header to change the model/thinking level or inspect capabilities. If Ollama is unavailable or has no installed models, the chat shows **Retry** and preserves your draft; Send stays disabled until an installed model is available.
+- Hypermania reads models and capabilities from the selected backend. Ollama capability annotations query `/api/show` directly; each new turn still validates availability against a fresh model list. If optional capability lookup fails, installed Ollama models can continue text-only turns with image input and explicit thinking controls disabled until support can be verified. Open the compact model summary in the conversation header to change the model/thinking level or inspect capabilities. If Ollama is unavailable or has no installed models, the chat shows **Refresh models** and preserves your draft; Send stays disabled until an installed model is available.
 - The chat fits the available viewport, including short windows. The message editor grows as you type within a height limit; **Expand/Collapse** provides more room for long prompts. **Stop** replaces Send during active model work. On small screens, **Menu** holds navigation and **Chats** opens history without leaving the conversation. **Read** toggles reading mode, which reduces chrome and hides the desktop history panel while keeping its Chats action available.
-- **Settings** opens in a separate tab to preserve the current draft and generation. Thinking and context changes save automatically; the system instruction shows unsaved/saved feedback and requires **Save instruction**. Changes apply between sends, including the system instruction used by follow-up model stages. Navigating away from a draft, pending attachments, or an active request triggers the browser's standard leave-page warning; this does not provide recovery after a reload or server restart.
+- On screens at least 1,440 pixels wide, both sent and received messages can grow to 1,200 pixels, within the available conversation space. Short messages stay compact.
+- **Settings** opens in a separate tab to preserve the current draft and generation. Switch back to the original chat tab to resume that draft. **Open chat** in Settings opens another chat view. Thinking and context changes save automatically. The system instruction shows unsaved/saved feedback and requires **Save instruction**. Changes apply between sends, including the system instruction used by follow-up model stages.
 - Scroll up to read earlier output without being pulled back by new chunks. Choose **Latest** to resume following the response. The **?** control provides keyboard and Keep working help by touch or keyboard.
-- Changing the model in an existing chat affects the next response and keeps earlier messages as context. New responses record which model generated them; older saved responses created before this metadata was added display **Model not recorded**.
+- Changing the model in an existing chat affects the next response and keeps earlier messages as context. Each backend remembers its own selected model, shared across browsers on this server. New responses record both their model and backend from the starting turn snapshot. Older responses display **Model not recorded** or **Backend not recorded** when that attribution is missing; Hypermania does not guess it. Provenance is excluded from outbound prompts. Opening a chat from another backend does not override the current backend's remembered selection.
 - Image uploads are blocked if the selected model does not support vision.
 - A chat containing directly uploaded images can only be continued with a vision-capable model because those earlier images remain part of its context.
-- A PDF's page images are sent on its first turn. Later turns retrieve at most six relevant pages (up to 24,000 characters of extracted text) instead of resending every page image. A vision model also receives the selected page images; a text-only model can continue from extractable text. Scanned or layout-dependent pages may still require a vision model.
-- **Thinking** is sent only when the selected model supports it. The model-options panel shows a thinking selector for capable models and shows the levels Ollama reports. Models with boolean-only thinking controls show **Auto**, **Off**, and **On**; **Low**, **Medium**, and **High** appear only for models that support named effort levels, such as GPT-OSS. Hypermania does not invent effort levels for models that do not advertise them, because unsupported values may be ignored, rejected, or resolved to the model's default.
-- **Context length** is passed to Ollama as `options.num_ctx`. Larger contexts consume more memory or VRAM.
-- Progress identifies the PDF being prepared, then distinguishes waiting for Ollama, receiving reasoning (when the model emits it), and generating an answer. After eight seconds without new model output, the label retains the last observed phase and shows elapsed time as `25s`, `8m50s`, or `1h30m25s`. Successful polls do not reset that timer. Reconnection, retry, polishing, and saving have separate statuses. These labels cannot identify Ollama's internal loading, queue, or prompt-processing stage, percentage complete, or remaining time.
+- A PDF's page images are sent on its first turn. Later turns share up to 24,000 characters of extracted text across at most six relevant pages, favoring passages near matching query terms. A vision model also receives the selected page images. A text-only model can continue from extractable text. Scanned or layout-dependent pages may still require a vision model.
+- **Thinking** is sent only when the selected model supports it. The model-options panel shows a thinking selector for capable models and shows the levels Ollama reports. Models with boolean-only thinking controls show **Auto**, **Off**, and **On**; **Low**, **Medium**, and **High** appear only for models that support named effort levels, such as GPT-OSS. Settings disables Thinking when the selected model does not advertise thinking controls and uses the same reported values as chat. Hypermania does not invent effort levels for models that do not advertise them, because unsupported values may be ignored, rejected, or resolved to the model's default.
+- **Context length** is passed to Ollama as `options.num_ctx`. For llama.cpp, configure capacity on llama-server; the Settings control is disabled. Larger contexts consume more memory or VRAM.
+- Progress identifies the PDF being prepared, then distinguishes waiting for the selected backend, receiving reasoning (when the model emits it), and generating an answer. After eight seconds without new model output, the label retains the last observed phase and shows elapsed time as `25s`, `8m50s`, or `1h30m25s`. Successful polls do not reset that timer. Reconnection, retry, polishing, and saving have separate statuses. These labels cannot identify Ollama's internal loading, queue, or prompt-processing stage, percentage complete, or remaining time.
+- While a model emits reasoning, **Thinking:** shows a short sentence from that output, updating at most once every two seconds. It shows **Thinking…** until a readable sentence is available and disappears when the answer starts. This is a model-provided excerpt rather than a separately generated summary; quality and availability depend on the model. Stop, connection, and idle notices take priority. Excerpts can contain information from your prompt; they are displayed as literal text and are not added to diagnostic logs.
 - **System instruction** is stored on the Hypermania server and sent before every conversation. It defaults to requesting English unless the user asks for another language; edit it in **Settings**, or save it blank to disable it.
-- Markdown and TeX math are rendered after a response completes. During streaming, content stays plain text so the layout does not jump. Inline math may use `$...$` or `\(...\)`; display math may use `$$...$$` or `\[...\]`. Code spans and fenced code blocks remain literal.
+- Markdown and TeX math are rendered after a response completes. During streaming, content stays plain text so the layout does not jump. Inline math may use `$...$` or `\(...\)`; display math may use `$$...$$` or `\[...\]`. Code spans and fenced code blocks remain literal. Currency in prose, including amounts such as `$400+` and `$200`, remains ordinary text; explicit `\\(...\\)` delimiters can disambiguate formulas.
 - Chat generation runs on the Hypermania server, so a mobile browser can suspend the tab and catch up on missed response chunks when it returns. Recoverable results are held in server memory for up to six hours; restarting Hypermania clears them.
 - The attachment button shows pending image/PDF counts. Choose **Show** to review or add files in a compact, scrollable tray; PDFs use filename rows and images retain small thumbnails. Adding files or sending collapses the tray to keep chat progress visible. You can inspect it during a request, while adding/removing files remains locked. Paste clipboard images into the message box to attach them, too. Failed sends retain pending files for retry; successful sends clear the pending tray.
 - Press **Enter** to send a message; use **Shift+Enter** for a new line.
 - Open **Manage prompts** in the header to launch the dedicated blue **Prompt library** management page in a new tab, preserving your current chat. Create or select a reusable prompt there. Edit its name or text and choose **Save version** to keep a dated snapshot; unchanged saves do not add versions. Expand **Version history** to review earlier text. **Copy prompt** copies the editor text to paste into chat. If clipboard access is blocked, the text is selected for manual copying. **Delete prompt** permanently removes that prompt and its versions.
 - Saved prompts and all versions are stored on the server and shared by browsers connecting to it. Storage failures preserve editor text for copying. Use **Reload prompts** to read another browser's changes (copy unsaved edits first). Conflicting saves are rejected instead of overwriting newer data.
 - Completed conversations are saved in the server's local SQLite database, including reasoning, model attribution, PDF page text, and images needed for follow-ups. Browsers connecting to the same server share history. Use **Reload chats** to see changes from another browser. Clearing browser site data does not delete server records.
+- To investigate missing context, reopen the chat and choose **Download chat debug** in **Chats**. Download once after reopening and again after sending the follow-up that shows the problem. The browser downloads `debug.json` with the loaded transcript, saved attachment data, current system instruction, and the exact main request body prepared since opening the chat. The backend can apply its own context limits. Review the file before sharing because it contains full chat, instruction, and attachment contents.
 - Use **New chat** to start a blank conversation. Select a saved chat to review or continue it, or use its trash-can control to permanently remove it from shared server storage.
+- Error recovery actions remain visible above scrollable explanations and diagnostic details, including on small screens. A stale model/connection state offers **Refresh models** instead of a request retry that cannot run yet; review the refreshed model and choose Send.
 - Each conversation has a stable thread ID. Each send has a separate request ID that follows its PDF rendering, model generation, and log entries. Failed sends preserve the draft and attachments, offer a retry, and show the request ID as a safe support reference.
 - Browser events and server request summaries are appended to `hypermania.log` beside `server.js`. To trace a reported failure, search that file for the request ID shown in the UI; matching entries also include the conversation `threadId` and, for model generations, the server `jobId`.
 
@@ -119,12 +162,26 @@ sudo systemctl restart hypermania
 sudo nano /etc/hypermania/hypermania.env
 ```
 
-If you edit `hypermania.env`, restart the service for changes to apply. Re-running the installer stops the service during the update, preserves the existing environment file and installed `data/` directory, then starts the service. Source-checkout `data/` is excluded from the copy. The service account owns only the data directory and diagnostic log; application code remains root-owned.
+If you edit `hypermania.env`, restart the service for changes to apply. Re-running the installer stops the service during the update, preserves the existing environment file and installed `data/` directory, then starts the service. Source-checkout `data/` is excluded from the copy. The service account owns the data directory and diagnostic log. Application code remains root-owned, belongs to the service group, and grants that group read/traversal access without write access. The installer repairs restrictive copied code permissions within the installation directory; it does not change permissions on external parent directories.
 
-- To investigate missing context, reopen the chat and choose **Download chat debug** in **Chats**. Download once after reopening and again after sending the follow-up that shows the problem. The browser downloads `debug.json` with the loaded transcript, saved attachment data, current system instruction, and the exact main request body prepared since opening the chat. The backend can apply its own context limits. Review the file before sharing because it contains full chat, instruction, and attachment contents.
+## Service permission checks
+
+Startup checks access using the account actually running Hypermania, before opening the HTTP listener. It checks application/page readability and directory traversal, database read/write access, the data directory permissions SQLite needs for journal files, and log write access. Missing data/log paths are checked through their closest existing parent without creating files. Failure identifies the current account, UID/GID, blocked paths, available ownership/mode metadata, and a remedy in the terminal or systemd journal. The app does not change ownership or elevate privileges.
+
+Owning the entire code directory is not required: root-owned code works when the service account can read it and traverse every parent directory. The data directory and database must be accessible to the service account, not only to your SSH login. If Node cannot even read the launcher/code, its own permission error occurs before application checks can run. Filesystem access checks are a preflight; SQLite still validates actual database operations, and mount/ACL changes after startup can cause later failures.
+
+Run a read-only permission check under the same account and Node executable as the service. For the default `hypermania` account and an apt-installed Node:
+
+```bash
+sudo -u hypermania /usr/bin/node /opt/joey/Hypermania/scripts/check-permissions.cjs
+sudo journalctl -u hypermania -n 40 --no-pager
+```
+
+For a manual launch, `npm run check:permissions` checks your current account. When using custom `HYPERMANIA_DATA_FILE` or `HYPERMANIA_LOG_FILE` settings, supply those same environment values to the check. Configure permissions for the service account shown by `systemctl show hypermania -p User -p Group`; do not assume that a successful interactive `npm start` proves the service can access the same paths.
+
 ## Server storage and browser import
 
-Hypermania uses Node's built-in SQLite at `data/hypermania.sqlite` beside `server.js`, independent of the working directory. No database service or additional npm dependency is required. Chats, prompts, and the five response preferences are shared across this installation; there are no separate private user accounts. In-memory generation jobs, unsent drafts, and pending files retain their existing lifetime. Completed responses become durable only after saving is acknowledged.
+Hypermania uses Node's built-in SQLite at `data/hypermania.sqlite` beside `server.js`, independent of the working directory. No database service or additional npm dependency is required. Chats, prompts, response preferences, and backend-specific model selections are shared across this installation. There are no separate private user accounts. Completed chats are durable after the server acknowledges the save.
 
 Open **Settings → Import browser data → Review browser import** to import older IndexedDB chats and localStorage prompt versions from the current browser profile and Hypermania address. The preview asks before sharing those records. Original browser data remains untouched. Repeating the import skips previously imported originals; conflicting or unreadable records are reported instead of replaced. Each other browser/profile/address must import its own data. Importing preferences is a separate checkbox; reload shared preferences afterward to update the Settings controls.
 
@@ -132,7 +189,7 @@ Preferences load before page controls initialize. **Reload preferences** reads c
 
 Attachment strings are transferred in 4 MiB chunks and stored separately from chat text. Text-only follow-ups reuse stored attachments. Limits are 64 MiB per encoded image (about 48 MiB of original image bytes), 2 GiB of encoded attachment data per chat, and 64 MiB per metadata/prompt-library request. Requests exceeding limits fail explicitly without truncation. Prompt libraries support up to 10,000 prompts and 10,000 versions per prompt within the request limit. Unreferenced uploads expire after seven days, with cleanup at startup and hourly. Use one Hypermania process per data directory.
 
-For backup, stop Hypermania (for systemd, `sudo systemctl stop hypermania`), copy the entire `data/` directory to a private backup location, then restart. To restore, stop the service, preserve a copy of the current directory, restore the backed-up directory, restore service-account ownership and restrictive permissions (directory `0700`, files `0600` on Linux), then restart. Startup checks SQLite integrity and schema version; the integrity scan takes longer as stored data grows. The synthetic 40 MiB rendered-image fixture is tested, but the 2 GiB ceiling is not a measured capacity guarantee. A corrupt or unsupported database is preserved and storage remains unavailable until repaired/restored. Never copy only the database file while the service is writing. Back up before a future schema upgrade; this release creates schema version 1 and does not migrate an existing server database.
+For backup, stop Hypermania (for systemd, `sudo systemctl stop hypermania`), copy the entire `data/` directory to a private backup location, then restart. To restore, stop the service, preserve a copy of the current directory, restore the backed-up directory, restore service-account ownership and restrictive permissions (directory `0700`, files `0600` on Linux), then restart. Startup checks SQLite integrity and schema version; the integrity scan takes longer as stored data grows. The synthetic 40 MiB rendered-image fixture is tested, but the 2 GiB ceiling is not a measured capacity guarantee. A corrupt or unsupported database is preserved and storage remains unavailable until repaired/restored. Never copy only the database file while the service is writing. Back up before a future schema upgrade; this release uses schema version 1. Optional backend provenance and the llama.cpp model preference need no schema migration; older application releases may reject new attributed histories, so retain a backup before rolling back.
 
 ## Security and operations
 
@@ -141,11 +198,13 @@ For backup, stop Hypermania (for systemd, `sudo systemctl stop hypermania`), cop
 - **Keep working** beside Send is enabled by default and remembered on this server. It removes Hypermania's generation deadline, so complex requests can continue beyond an hour. Turn it off to use the 30-minute limit. This policy also applies to follow-up answer generation.
 - **Stop** disconnects the current model request and restores your submitted message and pending attachments for retry, discarding the unfinished answer. It does not shut down Ollama; Ollama must honor the request disconnect. If offline, Stop stays pending until Hypermania can confirm the outcome. A response that already finished may complete normally if it wins the race with Stop.
 - In-progress and recently completed responses are retained in server memory for reconnecting browsers. The open page keeps retrying temporary connection failures and retrieves missed output from the same attempt without launching another generation. Retention remains bounded to 50 responses, 8 million characters per response, and six hours after completion. Real model/network errors and resource limits can still end a request.
-- Keep the page open to retain its active attempt. Reloading or closing the page does not restore its session, and restarting Hypermania loses in-memory jobs. This feature cannot recover a response that failed before it was enabled.
-- The browser endpoint control may be changed only from the local machine; use `OLLAMA_BASE` for the durable default.
+- The browser asks before leaving a chat with a draft, active response, or unacknowledged save. Confirm a reload in the **same tab** to resume a submitted response, including polishing or saving. Hypermania reconnects to the existing job and replays a pending save with its original mutation ID. If another tab changed or deleted the chat after that save committed, copy any text you want to keep from the local view, then reload to see the current chat history.
+- If the job expired or the server restarted before finishing, the submission returns to the composer when its browser checkpoint is available. The explanation stays visible as models reload. It sends again only when you choose **Send** or **Retry request**.
+- Recovery starts when model generation is submitted. It depends on session storage and IndexedDB in the original tab and browser profile. Opening a new tab or clearing site data can lose access to the checkpoint. If browser storage is unavailable or full, keep the original page open. IndexedDB temporarily stores submitted text, chat context, attachments, and unsaved output on the device. Hypermania clears the checkpoint after a terminal outcome and prunes abandoned records after seven days when the chat page next opens.
+- The browser endpoint control may be changed only over a loopback connection and saves durably. A local reverse proxy also connects over loopback: restrict access to configuration mutations at the proxy if it accepts remote clients. Forwarded headers do not establish client identity.
 - Ollama must be reachable by the machine and account running Hypermania. For the default setup, ensure `ollama serve` or the Ollama system service is running.
 - New image and PDF input requires a multimodal model. Text-only models are identified in the UI and will not receive new attachments, but they can continue a PDF conversation when useful page text was extracted. PDF processing requires Poppler (`pdfinfo`, `pdftotext`, and `pdftoppm`) on the Hypermania server; PDFs are limited to 25 MB and 32 pages, and conversations are limited to 16 PDFs.
-- Error banners intentionally show a high-level reason instead of raw server or Ollama diagnostics. Detailed technical failures are recorded with correlation IDs. Terminal Ollama timing and token/cache counters are logged when available, but prompts, file names, attachments, extracted text, and model output are not deliberately logged.
+- Error banners identify an Ollama HTTP failure directly, such as **Ollama returned a 500 error**. Expand **Ollama error details** to inspect its bounded JSON error message as literal text; if no readable message was returned, the status and log guidance remain. Details can contain paths or request text, so review them before sharing. They remain in the transient UI/server response job and are not added to saved conversations or routine logs. Use the request reference to correlate safe lifecycle entries; Ollama's own logs may contain more information. Terminal Ollama timing and token/cache counters are logged when available, but prompts, file names, attachments, extracted text, and model output are not deliberately logged.
 - `hypermania.log` grows over time; rotate or archive it as part of normal host maintenance.
 
 ## Development
@@ -178,13 +237,14 @@ npm run test:surface
 
 These checks protect the intended mobile hierarchy, attachment and recovery controls, progress labels, accessibility attributes, and isolated logging configuration. They do not replace a real-browser layout test.
 
-Optional browser verification uses an existing Playwright installation (it is not an application dependency): set `HYPERMANIA_PLAYWRIGHT` to its module directory, then run `node scripts/verify-server-storage.cjs`. This launches isolated headless Edge sessions with a temporary database and mock Ollama. It checks shared chat/prompt/preferences, conflicts, and browser imports without real model inference or PDF uploads.
+Run `npm run test:browser` with Playwright and Microsoft Edge available. If Playwright is installed outside the project, set `HYPERMANIA_PLAYWRIGHT` to its module directory. The runner uses isolated headless Edge sessions, a temporary database, and mock Ollama and llama.cpp endpoints. It covers backend switching with a preserved draft, mobile recovery controls, chat and prompt save conflicts, shared settings, and browser imports. Reload checks cover the leave-page guard, live streaming, polishing, Stop with a pending image, reuse of stored attachments, missing-job recovery after model discovery, and save replay after a concurrent edit or deletion.
 
 ## Project layout
 
 | Path | Purpose |
 | --- | --- |
-| `server.js` | Static-file server and Ollama API proxy. |
+| `server.js` | Static-file server, backend discovery, and retained chat jobs. |
+| `inference-backend.js`, `inference-turns.js` | llama.cpp protocol adapter and immutable server-owned turn snapshots. |
 | `public/` | Browser interface, client logic, and styles. |
 | `storage.js`, `storage-api.js` | Transactional SQLite persistence and storage-only HTTP access rules. |
 | `data/` | Private runtime database and journals; excluded from Git and installer source copies. |

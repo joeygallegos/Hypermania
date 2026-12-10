@@ -1,7 +1,8 @@
 const path = require("node:path");
 const fs = require("node:fs");
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { openStorage, StorageError } = require("./storage");
+const { environmentConfig } = require("./inference-config");
 
 function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite"), publicOrigin = process.env.HYPERMANIA_ORIGIN }) {
   if (!path.isAbsolute(filename)) throw new Error("HYPERMANIA_DATA_FILE must be an absolute file path.");
@@ -25,6 +26,14 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
   try { store = openStorage(filename); }
   catch { console.error("Server storage is unavailable. Check the data file and permissions; existing data was preserved."); }
 
+  function inferenceConfig() {
+    if (!store) throw new StorageError(503, "Server storage is unavailable.");
+    const saved = store.settings("inference");
+    // Do not even parse environment defaults once a durable configuration exists.
+    // A changed service environment must not override the operator's saved values.
+    return saved.value === null ? { revision: 0, value: environmentConfig() } : saved;
+  }
+
   async function handleStorage(req, res) {
     const reply = (status, payload) => {
       const body = JSON.stringify(payload);
@@ -35,6 +44,10 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
       res.end(body);
     };
     try {
+      const url = new URL(req.url, "http://storage.local");
+      const inference = url.pathname === "/api/inference/config";
+      const legacy = url.pathname === "/api/ollama/config";
+      const connectionConfig = inference || legacy;
       const origin = req.headers.origin;
       // TLS-terminating proxies must configure their public origin explicitly.
       // Untrusted forwarded headers never establish an allowed browser origin.
@@ -45,20 +58,46 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
       if (!["GET", "POST", "PUT", "DELETE"].includes(req.method)) throw new StorageError(405, "Method not allowed.");
       // Requiring a non-simple header on reads as well as writes prevents
       // cross-site forms/resources from using endpoints without a preflight.
-      if (req.headers["x-hypermania-storage"] !== "1") throw new StorageError(403, "Storage request header is required.");
+      if (!legacy && req.headers["x-hypermania-storage"] !== "1") throw new StorageError(403, "Storage request header is required.");
       if (!store) throw new StorageError(503, "Server storage is unavailable. Check the data file and permissions, then restart Hypermania.");
-      const url = new URL(req.url, "http://storage.local");
+      if (connectionConfig && !["GET", legacy ? "POST" : "PUT"].includes(req.method)) throw new StorageError(405, "Method not allowed.");
+      if (connectionConfig && req.method !== "GET") {
+        const address = req.socket.remoteAddress;
+        // Never trust forwarded addresses to grant endpoint-editing privileges.
+        if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address)) {
+          throw new StorageError(403, "Changing inference endpoints is allowed only from the local machine.");
+        }
+        // An arbitrary Host and matching Origin can both come from a rebinding
+        // domain. Trust aliases only when the operator pinned their public origin.
+        let hostname;
+        try { hostname = new URL(ownOrigin).hostname; } catch { /* Reject malformed Host below. */ }
+        if (!publicOrigin && !["localhost", "127.0.0.1", "[::1]"].includes(hostname)) {
+          throw new StorageError(403, "Edit inference endpoints using localhost, or configure HYPERMANIA_ORIGIN for this address.");
+        }
+      }
       const parts = url.pathname.slice("/api/storage/".length).split("/");
       let payload;
       if (req.method !== "GET") {
         if (req.headers["content-type"]?.split(";")[0] !== "application/json") throw new StorageError(415, "JSON content is required.");
-        const limit = parts[0] === "chunks" ? 5 * 1024 * 1024 : 64 * 1024 * 1024;
+        const limit = connectionConfig ? 16 * 1024 : parts[0] === "chunks" ? 5 * 1024 * 1024 : 64 * 1024 * 1024;
         try { payload = JSON.parse((await readBody(req, limit)).toString("utf8")); }
         catch (error) { throw new StorageError(error.statusCode || 400, error.statusCode === 413 ? "Storage request is too large." : "Invalid JSON storage request."); }
         if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new StorageError(400, "Invalid storage request.");
       }
       let result;
-      if (parts.length === 1 && ["preferences", "prompts"].includes(parts[0])) {
+      if (connectionConfig) {
+        if (req.method === "GET") result = inferenceConfig();
+        else {
+          // The compatibility route keeps its original body/response shape. Its
+          // writes share the revision so modern clients detect legacy edits too.
+          if (legacy) {
+            const current = inferenceConfig();
+            payload = { revision: current.revision, mutationId: randomUUID(), value: { ...current.value, ollamaBase: payload.ollamaBase } };
+          }
+          result = store.saveSettings("inference", payload);
+        }
+        if (legacy) result = { ollamaBase: result.value.ollamaBase };
+      } else if (parts.length === 1 && ["preferences", "prompts"].includes(parts[0])) {
         if (req.method === "GET") result = store.settings(parts[0]);
         else if (req.method === "PUT") result = store.saveSettings(parts[0], payload);
       } else if (parts[0] === "conversations" && parts.length <= 2) {
@@ -85,6 +124,7 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
       reply(status, { error: status === 503 ? "Server storage is unavailable. Your work is still in this page; retry saving." : error.message });
     }
   }
+  handleStorage.inferenceConfig = inferenceConfig;
   handleStorage.close = () => store?.close();
   return handleStorage;
 }

@@ -67,6 +67,25 @@ test("toOllamaMessages preserves context while removing local model attribution"
   assert.equal(history[1].model, "model-a");
 });
 
+test("optional backend provenance is assistant-only and never enters either outbound context path", () => {
+  const { isValidDocumentContext, buildDocumentMessages } = require("../public/document-context");
+  for (const backend of ["ollama", "llama.cpp", undefined]) {
+    const history = [{ role: "user", content: "Question" },
+      { role: "assistant", content: "Answer", model: "same-alias", ...(backend ? { backend } : {}) }];
+    assert.equal(history.every(isValidHistoryMessage), true);
+    assert.equal(isValidDocumentContext(history, []), true);
+    assert.equal(toOllamaMessages(history)[1].backend, undefined);
+    assert.equal(buildDocumentMessages({ history, documents: [], query: "Question", mode: "context" })[1].backend, undefined);
+  }
+  for (const backend of ["other", "", null, {}, ["ollama"]]) {
+    const message = { role: "assistant", content: "Answer", backend };
+    assert.equal(isValidHistoryMessage(message), false);
+    assert.equal(isValidDocumentContext([message], []), false);
+  }
+  assert.equal(isValidHistoryMessage({ role: "user", content: "Question", backend: "ollama" }), false);
+  assert.equal(isValidDocumentContext([{ role: "user", content: "Question", backend: "ollama" }], []), false);
+});
+
 test("toOllamaMessages never forwards local document references", () => {
   assert.deepEqual(toOllamaMessages([
     { role: "user", content: "Review it", documentIds: ["pdf-1"] },

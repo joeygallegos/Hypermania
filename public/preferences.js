@@ -1,6 +1,6 @@
 (() => {
   const defaults = {
-    model: "", thinkMode: "auto", contextSize: "8192", keepWorking: "true",
+    model: "", llamaCppModel: "", thinkMode: "auto", contextSize: "8192", keepWorking: "true",
     systemInstruction: "Always respond in English unless the user asks for another language.",
   };
   let values = { ...defaults };
@@ -55,6 +55,10 @@
     preferences[`get${suffix}`] = () => key === "keepWorking" ? values[key] !== "false" : values[key];
     preferences[`set${suffix}`] = (value) => write(key, key === "keepWorking" ? Boolean(value) : value);
   }
+  // The original model preference remains Ollama's selection, including browser
+  // imports and older callers. llama.cpp never borrows or overwrites that value.
+  preferences.getModel = (backend = "ollama") => values[backend === "llama.cpp" ? "llamaCppModel" : "model"];
+  preferences.setModel = (value, backend = "ollama") => write(backend === "llama.cpp" ? "llamaCppModel" : "model", value);
   preferences.ready = preferences.reload();
   window.hypermaniaPreferences = preferences;
 })();

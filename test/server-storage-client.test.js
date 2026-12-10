@@ -14,7 +14,9 @@ function fixture(t) {
   let store = openStorage(filename);
   t.after(() => { store.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   let uploads = 0;
+  let downloads = 0;
   let loseAck = false;
+  let loseRead = false;
   function page() {
     const window = {};
     vm.runInNewContext(source, { window, crypto: { randomUUID }, AbortController, setTimeout, clearTimeout,
@@ -25,20 +27,27 @@ function fixture(t) {
         try {
           if (parts[0] === "chunks") {
             if (options.method === "PUT") { uploads++; result = store.putChunk(parts[1], parts[2], Number(parts[3]), payload.content); }
-            else result = store.getChunk(parts[1], parts[2], Number(parts[3]));
+            else { downloads++; result = store.getChunk(parts[1], parts[2], Number(parts[3])); }
           } else if (parts[0] === "conversations") {
             if (options.method === "PUT") result = store.saveConversation(parts[1], payload);
-            else result = store.getConversation(parts[1]);
+            else {
+              if (loseRead) { loseRead = false; throw new Error("Lost read"); }
+              result = store.getConversation(parts[1]);
+            }
           } else if (parts[0] === "hash") result = { hash: createHash("sha256").update(payload.content).digest("hex") };
           else if (parts.join("/") === "import/check") result = { skipped: store.checkImport(payload.source, payload.fingerprint) };
-        } catch (error) { return { ok: false, status: error.status || 503, json: async () => ({ error: error.message }) }; }
+        } catch (error) {
+          if (!error.status) throw error;
+          return { ok: false, status: error.status, json: async () => ({ error: error.message }) };
+        }
         if (loseAck && parts[0] === "conversations" && options.method === "PUT") { loseAck = false; throw new Error("Lost acknowledgment"); }
         return { ok: true, json: async () => structuredClone(result) };
       },
     });
     return window.hypermaniaStorage;
   }
-  return { get store() { return store; }, page, uploads: () => uploads, loseAck: () => { loseAck = true; },
+  return { get store() { return store; }, page, uploads: () => uploads, downloads: () => downloads,
+    loseAck: () => { loseAck = true; }, loseRead: () => { loseRead = true; },
     reopen: () => { store.close(); store = openStorage(filename); }, };
 }
 function summary(id = randomUUID()) {
@@ -76,6 +85,87 @@ test("lost save acknowledgment retries the same mutation without another convers
   assert.equal(saved.revision, 1);
   assert.equal(f.store.list().length, 1);
 });
+
+test("reload before the save checkpoint reuses committed direct images and PDF pages without downloading them", async (t) => {
+  const f = fixture(t);
+  const original = summary();
+  const history = [{ role: "user", content: "First", images: ["AAAA"], documentIds: ["pdf"] }];
+  const documents = [{ id: "pdf", name: "Synthetic.pdf", pages: [{ number: 1, text: "Source", image: "BBBB" }] }];
+  const saved = await f.page().saveConversation(original, history, documents);
+  const originalRecord = f.store.getConversation(original.id);
+  const uploadCount = f.uploads();
+  const reopened = f.page();
+
+  history.push({ role: "user", content: "Text-only follow-up" });
+  const followUp = await reopened.saveConversation(saved, history, documents, undefined, { resumed: true });
+  assert.equal(f.uploads(), uploadCount);
+  assert.equal(f.downloads(), 0);
+
+  // A fresh tab with a newly attached image still reuses the older PDF page.
+  history.push({ role: "user", content: "Image follow-up", images: ["CCCC"] });
+  await f.page().saveConversation(followUp, history, documents, undefined, { resumed: true });
+  const withNewImage = f.store.getConversation(original.id);
+  assert.equal(withNewImage.history[0].images[0], originalRecord.history[0].images[0]);
+  assert.equal(withNewImage.documents[0].pages[0].image, originalRecord.documents[0].pages[0].image);
+  assert.equal(f.uploads(), uploadCount + 1);
+  assert.equal(f.downloads(), 0);
+});
+
+test("replaying a lost acknowledgment seeds the attachment cache for the next save", async (t) => {
+  const f = fixture(t);
+  const original = summary();
+  const history = [{ role: "user", content: "First", images: ["AAAA"], documentIds: ["pdf"] }];
+  const documents = [{ id: "pdf", name: "Synthetic.pdf", pages: [{ number: 1, text: "Source", image: "BBBB" }] }];
+  let payload;
+  f.loseAck();
+  await assert.rejects(f.page().saveConversation(original, history, documents, undefined, {
+    checkpoint(body) { payload = body; },
+  }), /retry saving/);
+
+  const reopened = f.page();
+  f.loseRead();
+  // An acknowledged PUT with unavailable revision metadata remains retryable
+  // using the exact body. It must never create a second version.
+  await assert.rejects(reopened.saveConversation(original, history, documents, undefined, { payload }),
+    (error) => !error.status && /retry saving/.test(error.message));
+  const recovered = await reopened.saveConversation(original, history, documents, undefined, { payload });
+  assert.equal(recovered.revision, 1);
+  const uploadCount = f.uploads();
+  history.push({ role: "user", content: "Text-only follow-up" });
+  assert.equal((await reopened.saveConversation(recovered, history, documents)).revision, 2);
+  assert.equal(f.uploads(), uploadCount);
+  assert.equal(f.downloads(), 0);
+});
+
+for (const change of ["deleted", "advanced"]) {
+  test(`a save replay reports a historical receipt when another tab has ${change} the chat`, async (t) => {
+    const f = fixture(t);
+    const original = summary();
+    const history = [{ role: "user", content: "First" }];
+    let payload;
+    f.loseAck();
+    await assert.rejects(f.page().saveConversation(original, history, [], undefined, {
+      checkpoint(body) { payload = body; },
+    }), /retry saving/);
+    const saved = f.store.getConversation(original.id).summary;
+    let current = null;
+    if (change === "deleted") f.store.deleteConversation(original.id, { revision: saved.revision, mutationId: randomUUID() });
+    else current = await f.page().saveConversation(saved, [...history, { role: "user", content: "Another tab" }], []);
+
+    await assert.rejects(f.page().saveConversation(original, history, [], undefined, { payload }),
+      (error) => {
+        assert.equal(error.status, 409);
+        assert.deepEqual(structuredClone(error.recoveryConflict.summary), current);
+        return true;
+      });
+    assert.equal(f.store.list().length, current ? 1 : 0);
+    // With no acknowledged receipt, a stale base is an unsaved conflict.
+    await assert.rejects(f.page().saveConversation(saved,
+      [...history, { role: "user", content: "New attachment", images: ["AAAA"] }], [], undefined, { resumed: true }),
+    (error) => error.status === 409 && !error.recoveryConflict);
+    assert.equal(f.uploads(), 0);
+  });
+}
 
 test("chat import retries skip originals even after server deletion, and divergent originals conflict", async (t) => {
   const f = fixture(t);

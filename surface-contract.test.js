@@ -68,14 +68,14 @@ test("send progress and recovery controls preserve a retryable draft", () => {
   assert.match(app, /function hasDraft\(\)[\s\S]*?prompt[\s\S]*?state\.images\.length[\s\S]*?state\.pdfs\.length/);
   assert.match(app, /el\("send"\)\.disabled = state\.requestInProgress \|\| state\.storageLoading \|\| Boolean\(state\.pendingConversationSummary\) \|\| state\.modelReady === false \|\| !hasDraft\(\)/);
   assert.match(app, /pdfPreparationStatus\(pdf, index \+ 1, pendingPdfs\.length\)/);
-  assert.match(app, /setBusy\(true, "Waiting for Ollama…"\)/);
-  assert.match(app, /"Receiving reasoning…" : "Generating answer…"/);
+  assert.match(app, /setBusy\(true, state\.activeInference\?\.backend === "llama\.cpp" \? "Waiting for llama\.cpp…" : "Waiting for Ollama…"\)/);
+  assert.match(app, /preview\.shown \? `Thinking: \$\{preview\.shown\}` : "Thinking…"/);
   assert.match(app, /setBusy\(true, "Saving chat\.\.\."\)/);
   assert.match(app, /retry\.textContent = "Retry request"/);
   assert.match(app, /copy\.textContent = "Copy reference"/);
   assert.match(app, /navigator\.clipboard\.writeText\(referenceId\)/);
   assert.match(app, /Reference ID: \$\{referenceId\}/);
-  assert.match(app, /const draftText = el\("prompt"\)\.value;\s+const prompt = draftText\.trim\(\);/);
+  assert.match(app, /const draftText = recovered\?\.turn\.draftText \?\? el\("prompt"\)\.value;\s+const prompt = draftText\.trim\(\);/);
   assert.match(app, /const renderedUserMessage = addMessage\([\s\S]*?el\("prompt"\)\.value = "";\s+setAttachmentTrayOpen\(false\);\s+setBusy\(true/);
   assert.match(app, /catch \(error\) \{[\s\S]*?el\("prompt"\)\.value = draftText;[\s\S]*?endGenerationMonitor\("Request failed\. Your message is ready to retry\."\)/);
   assert.match(app, /Keep raw File objects untouched until persistence succeeds/);
@@ -108,7 +108,7 @@ test("model switching keeps context clear, attributable, and accessible", () => 
   assert.match(html, /id="modelMeta" class="model-meta" aria-live="polite" aria-atomic="true"/);
   assert.match(app, /Previous messages in this chat will be included as context\./);
   assert.match(app, /This model can't continue this chat\./);
-  assert.match(app, /state\.history\.push\(\{ role: "assistant", content: reply, thinking, model \}\)/);
+  assert.match(app, /state\.history\.push\(\{ role: "assistant", content: reply, thinking, model, backend: state\.activeInference\.backend \}\)/);
   assert.match(app, /messages: documentContext\.mode === "none"[\s\S]*?buildDocumentMessages\(/);
   assert.match(documentContext, /const selectedPages = selectDocumentPages/);
   assert.doesNotMatch(app, /createMessage\("assistant", message, "preflight check"\)/);
@@ -143,7 +143,7 @@ test("system instruction is editable, persisted, and included in future requests
   assert.match(settingsHtml, /id="systemInstruction"[\s\S]*?aria-describedby="systemInstructionHint"/);
   assert.match(settingsHtml, /Leave blank to send no system instruction\./);
   assert.match(settings, /preferences\.setSystemInstruction\(instruction\)/);
-  assert.match(app, /state\.activeSystemInstruction = window\.hypermaniaPreferences\.getSystemInstruction\(\)/);
+  assert.match(app, /state\.activeSystemInstruction = recovered\s*\? recovered\.turn\.systemInstruction : window\.hypermaniaPreferences\.getSystemInstruction\(\)/);
   assert.match(app, /buildDocumentMessages\([\s\S]*?systemInstruction/);
 });
 

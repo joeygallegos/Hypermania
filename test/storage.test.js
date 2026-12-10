@@ -44,6 +44,19 @@ test("acknowledged data survives restart, preserves context, and supports atomic
   assert.equal(f.reopen().list().length, 0);
 });
 
+test("mixed-backend history survives SQLite reopen while older unattributed messages remain readable", (t) => {
+  const f = fixture(t);
+  const payload = chat();
+  payload.history.push({ role: "user", content: "Continue" }, { role: "assistant", content: "Second answer", model: "second", backend: "llama.cpp" },
+    { role: "user", content: "Again" }, { role: "assistant", content: "Third answer", model: "third", backend: "ollama" });
+  f.store.saveConversation(payload.summary.id, payload);
+  const restored = f.reopen().getConversation(payload.summary.id);
+  assert.equal(restored.history[1].backend, undefined);
+  assert.equal(restored.history[3].backend, "llama.cpp");
+  assert.equal(restored.history[5].backend, "ollama");
+  assert.deepEqual(restored.history, payload.history);
+});
+
 test("attachment chunks publish with context, stay immutable, and disappear on chat deletion", (t) => {
   const { store } = fixture(t);
   const payload = chat();

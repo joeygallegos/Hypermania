@@ -30,7 +30,7 @@ function harness(handler) {
       return 1;
     },
     clearTimeout() {},
-    publicError: (message, diagnostic, referenceId) => Object.assign(new Error(diagnostic), { publicMessage: message, referenceId }),
+    publicError: (message, diagnostic, referenceId, ollamaError, upstreamStatus) => Object.assign(new Error(diagnostic), { publicMessage: message, referenceId, ollamaError, upstreamStatus }),
     apiResponseError: (body, fallback) => {
       let payload = {};
       try { payload = JSON.parse(body); } catch { /* Proxy responses need not be JSON. */ }
@@ -44,6 +44,38 @@ function harness(handler) {
   vm.runInContext(lifecycle, context);
   return { context, state, calls, labels, advance: (ms) => { now += ms; }, now: () => now };
 }
+
+test("reload waits briefly for an unacknowledged job without submitting it again", async () => {
+  const output = line("resumed answer");
+  let polls = 0;
+  const h = harness((url, options) => {
+    assert.equal(url, "/api/chat/jobs/existing-job?offset=0");
+    assert.equal(options.method, undefined);
+    if (++polls === 1) return { ok: false, status: 404, text: async () => "{}" };
+    return reply({ offset: output.length, data: output, status: "complete" });
+  });
+  h.state.resumeJobId = "existing-job";
+  h.state.recovery = { accepted: false };
+  h.context.rememberRecovery = (changes) => Object.assign(h.state.recovery, changes);
+  h.context.buildRequestBody = () => assert.fail("A resumed job must not build a fresh request");
+  assert.equal((await h.context.streamChat("model", [], false, {}, false)).content, "resumed answer");
+  assert.equal(polls, 2);
+  assert.equal(h.state.recovery.accepted, true);
+});
+
+test("reload repeats a pending Stop against the original job", async () => {
+  const h = harness((url, options) => {
+    if (options.method === "POST") return reply({ status: "canceled" });
+    return reply({ offset: 0, data: "", status: "canceled" });
+  });
+  h.state.resumeJobId = "existing-job";
+  h.state.recovery = { accepted: true };
+  h.state.stopRequested = true;
+  await assert.rejects(h.context.streamChat("model", [], false, {}, false), { name: "ChatCanceledError" });
+  assert.deepEqual(h.calls.map(({ url }) => url), [
+    "/api/chat/jobs/existing-job/cancel", "/api/chat/jobs/existing-job?offset=0",
+  ]);
+});
 
 test("long foreground/background outages retain stage and offset past an hour", async () => {
   let polls = 0;
@@ -191,4 +223,16 @@ test("a recovered follow-up replaces reconnect status without a generation monit
   const result = await h.context.fetchChatOnce("model", [], false, { mode: "none" });
   assert.equal(result.content, "polished");
   assert.equal(h.labels.at(-1), "Generating final answer…");
+});
+
+
+test("failed-job polling carries private details separately from the safe exception message", async () => {
+  const h = harness((url) => url === "/api/chat/jobs" ? reply({ id: "job" })
+    : reply({ offset: 0, data: "", status: "failed", error: "Model request failed.", requestId: "reference", upstreamStatus: 500, ollamaError: "PRIVATE_DETAIL" }));
+  await assert.rejects(h.context.streamChat("model", [], false, {}, false), (error) => {
+    assert.equal(error.message, "Model request failed.");
+    assert.equal(error.ollamaError, "PRIVATE_DETAIL");
+    assert.equal(error.upstreamStatus, 500);
+    return true;
+  });
 });

@@ -79,6 +79,31 @@ test("still recognizes division and formulas starting with a number", () => {
   }
 });
 
+test("financial prose with plus signs preserves amounts and spaces from the reported screenshot", () => {
+  // Reconstructed prose: the first monetary plus previously made everything
+  // through the second dollar sign appear as a KaTeX formula.
+  const sources = [
+    'Redirect the saved $400+ directly to your Fidelity card. This one move covers your entire extra $200 payoff goal and more.',
+    'Save $400 + $200 this month.',
+    'Redirect $400+ directly to your **Fidelity** card and cover $200.',
+    'Save $400+ this month and $200 next month, then calculate $55 / 2$.',
+  ];
+  for (const source of sources.slice(0, 3)) assert.deepEqual(splitMathSegments(source), [{ type: "text", value: source }]);
+  const mixed = splitMathSegments(sources[3]);
+  assert.equal(mixed.filter((segment) => segment.type === "math").length, 1);
+  assert.equal(mixed.find((segment) => segment.type === "math").value, "55 / 2");
+  assert.equal(mixed.map((segment) => segment.raw || segment.value).join(""), sources[3]);
+});
+
+test("numeric formulas containing TeX prose arguments and explicit delimiters remain supported", () => {
+  for (const source of [String.raw`$55 + 2 \text{ hours}$`, String.raw`$55 \div 2 = \mathbf{\$27.50 \text{ per hour}}$`,
+    String.raw`\(400 + \text{saved funds}\)`]) {
+    const [math] = splitMathSegments(source);
+    assert.equal(math.type, "math");
+    assert.match(katex.renderToString(math.value, { trust: false }), /katex/);
+  }
+});
+
 test("leaves unmatched delimiters readable", () => {
   const source = String.raw`The model returned $x + 1 without a close.`;
   assert.deepEqual(splitMathSegments(source), [{ type: "text", value: source }]);

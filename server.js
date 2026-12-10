@@ -1,3 +1,5 @@
+require("./scripts/check-node.cjs")();
+
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
@@ -7,6 +9,9 @@ const { randomUUID, createHash } = require("crypto");
 const { execFile } = require("child_process");
 const { promisify } = require("util");
 const { Readable } = require("stream");
+const { readOllamaError } = require("./ollama-error-response");
+const { normalizeOllamaError } = require("./public/ollama-errors");
+const inferenceBackend = require("./inference-backend");
 
 const PORT = Number(process.env.PORT || 3111);
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -73,29 +78,22 @@ function runPdfTool(tool, args, options)
   return execFileAsync(process.execPath, [PDF_TOOL_RUNNER, tool, ...args], options);
 }
 
-function normalizeOllamaBase(value)
+function getOllamaBase()
 {
-  let url;
-  try
-  {
-    url = new URL(String(value || ""));
-  } catch
-  {
-    throw new Error("Ollama instance must be a complete HTTP(S) URL.");
-  }
-
-  if (!url.hostname || !["http:", "https:"].includes(url.protocol))
-  {
-    throw new Error("Ollama instance must use http:// or https:// and include a hostname or IP address.");
-  }
-  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash)
-  {
-    throw new Error("Ollama instance must be a base URL without credentials, paths, queries, or fragments.");
-  }
-  return url.origin;
+  return getInferenceConfiguration().value.ollamaBase;
 }
 
-let ollamaBase = normalizeOllamaBase(process.env.OLLAMA_BASE || "http://127.0.0.1:11434");
+function getInferenceConfiguration()
+{
+  try { return handleStorage.inferenceConfig(); }
+  catch
+  {
+    // An unreadable store may contain a saved endpoint. Falling back to the
+    // environment could send private prompts to a different inference service.
+    throw Object.assign(new Error("Inference configuration is unavailable. Check server storage and endpoint environment defaults, then restart Hypermania."),
+      { code: "INFERENCE_CONFIG_UNAVAILABLE" });
+  }
+}
 
 function stamp()
 {
@@ -205,9 +203,9 @@ function ollamaResponse(response)
   };
 }
 
-function requestOllama(targetPath, body, signal)
+function requestOllama(targetPath, body, signal, base = getOllamaBase())
 {
-  const target = new URL(targetPath, ollamaBase);
+  const target = new URL(targetPath, base);
   const transport = target.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) =>
   {
@@ -740,6 +738,11 @@ function observeOllamaTelemetry(job, text, flush = false)
     {
       continue;
     }
+    if (payload && Object.hasOwn(payload, "error"))
+    {
+      job.ollamaError = normalizeOllamaError(payload.error);
+      throw Object.assign(new Error("Ollama reported a generation error."), { code: "OLLAMA_STREAM_ERROR" });
+    }
     if (payload?.done !== true) continue;
 
     // Model output, prompts, images, filenames, and context are deliberately
@@ -774,14 +777,23 @@ async function runChatJob(job, body)
   try
   {
     if (job.status === "canceled") return;
-    const response = await requestOllama("/api/chat", body, controller.signal);
+    if (job.inferenceError) throw Object.assign(new Error(job.inferenceError), { code: "INFERENCE_CONFIG_UNAVAILABLE" });
+    const response = job.inference
+      ? await inferenceBackend.requestChat(job.inference, JSON.parse(body.toString("utf8")), controller.signal, requestOllama)
+      : await requestOllama("/api/chat", body, controller.signal);
 
     if (!response.ok)
     {
-      // An upstream error body can echo private prompts, filenames, or answers.
-      // Record only its numeric status; the catch path closes the unread body.
+      // Capture only bounded display details. The lifecycle log below remains
+      // an allowlist because the message may include private request content.
       job.upstreamStatus = response.status;
       failure = "upstream_http_error";
+      if (job.inference?.backend !== "llama.cpp") job.ollamaError = await readOllamaError(response);
+      else {
+        // The OpenAI error shape can contain paths or echoed input. Keep only
+        // the HTTP status; never label llama.cpp details as an Ollama failure.
+        await response.body?.cancel();
+      }
       throw new Error("Ollama returned an unsuccessful HTTP status.");
     }
     if (!response.body)
@@ -817,11 +829,18 @@ async function runChatJob(job, body)
       job.status = "failed";
       job.error = job.timedOut
         ? "The model request exceeded the 30-minute response limit."
-        : "The model request failed. Check the server log and try again.";
+        : error.code === "INFERENCE_CONFIG_UNAVAILABLE" ? error.message
+          : error.code === "LLAMA_STREAM_ERROR" || error.code === "INFERENCE_INPUT" ? error.message
+            : job.inference?.backend === "llama.cpp" ? "The llama.cpp request failed. Check the inference server and try again."
+              : "The model request failed. Check the server log and try again.";
       // Lifecycle diagnostics are an allowlist, never upstream error text.
       // Even transport exceptions are untrusted and may include response data.
       job.errorDetails = job.timedOut ? "generation_timeout"
-        : error.code === "CHAT_RESPONSE_LIMIT" ? "response_limit" : failure;
+        : error.code === "INFERENCE_CONFIG_UNAVAILABLE" ? "inference_config_unavailable"
+          : error.code === "LLAMA_STREAM_ERROR" ? "upstream_stream_error"
+            : error.code === "INFERENCE_INPUT" ? "invalid_inference_input"
+              : error.code === "CHAT_RESPONSE_LIMIT" ? "response_limit"
+          : error.code === "OLLAMA_STREAM_ERROR" ? "upstream_stream_error" : failure;
     }
     // A resource-limit or upstream failure must also terminate the individual
     // transport so Ollama is not left producing an uncollectable response.
@@ -833,6 +852,7 @@ async function runChatJob(job, body)
     if (reader) reader.releaseLock();
     job.controller = null;
     job.updatedAt = Date.now();
+    if (job.turnId) inferenceTurns.touch(job.turnId);
     await appendLogSafely({
       source: "chat_job",
       event: "finished",
@@ -850,6 +870,8 @@ async function runChatJob(job, body)
 
 async function handleChatJobs(req, res)
 {
+  // Response text and error details can contain private request data.
+  res.setHeader("Cache-Control", "no-store");
   const trace = getTraceContext(req);
   const requestUrl = new URL(req.url, "http://localhost");
   pruneChatJobs();
@@ -880,6 +902,7 @@ async function handleChatJobs(req, res)
     }
 
     if ((payload.keepWorking !== undefined && typeof payload.keepWorking !== "boolean")
+      || (payload.turnId !== undefined && (typeof payload.turnId !== "string" || !TRACE_ID_PATTERN.test(payload.turnId)))
       || (payload.jobId !== undefined && (typeof payload.jobId !== "string" || !TRACE_ID_PATTERN.test(payload.jobId))))
     {
       sendError(res, 400, "Invalid chat job options.", trace.requestId);
@@ -887,14 +910,16 @@ async function handleChatJobs(req, res)
     }
 
     const keepWorking = payload.keepWorking === true;
+    const turnId = payload.turnId;
     const id = payload.jobId?.toLowerCase() || randomUUID();
     delete payload.keepWorking;
     delete payload.jobId;
+    delete payload.turnId;
     payload.stream = true;
     const modelBody = Buffer.from(JSON.stringify(payload));
     // Store a fixed-size identity, not another copy of a potentially large PDF
     // prompt. A retry may recover an acknowledged-or-lost creation safely.
-    const fingerprint = createHash("sha256").update(modelBody).update(String(keepWorking)).digest("hex");
+    const fingerprint = createHash("sha256").update(modelBody).update(String(keepWorking)).update(turnId || "").digest("hex");
     const existing = chatJobs.get(id);
     if (existing)
     {
@@ -920,6 +945,10 @@ async function handleChatJobs(req, res)
       ...trace,
       keepWorking,
       fingerprint,
+      turnId,
+      // Legacy clients have no turn token. Pin their endpoint at job creation;
+      // modern clients share the server-owned snapshot across all turn stages.
+      inference: turnId ? inferenceTurns.get(turnId) : null,
       // Install the handle before logging/acknowledgment yields, so an early
       // Stop cannot race the runner and leave a newly started request orphaned.
       controller: new AbortController(),
@@ -930,6 +959,20 @@ async function handleChatJobs(req, res)
       telemetryBuffer: "",
       updatedAt: Date.now(),
     };
+    if (job.inference && payload.model !== job.inference.model) {
+      sendError(res, 400, "The model differs from the active inference turn.", trace.requestId);
+      return;
+    }
+    if (!job.inference) {
+      try {
+        const config = getInferenceConfiguration();
+        if (config.value.backend === "llama.cpp") {
+          sendError(res, 400, "Create an inference turn before requesting llama.cpp generation.", trace.requestId);
+          return;
+        }
+        job.inference = { backend: "ollama", endpoint: config.value.ollamaBase, model: payload.model, capabilities: [] };
+      } catch (error) { job.inferenceError = error.message; }
+    }
     chatJobs.set(job.id, job);
     await appendLogSafely({ source: "chat_job", event: "started", ...trace, jobId: job.id });
     sendJson(res, 202, { id: job.id, requestId: trace.requestId });
@@ -982,64 +1025,28 @@ async function handleChatJobs(req, res)
     offset: job.data.length,
     data: job.data.slice(offset),
     requestId: job.requestId,
+    ...(job.inference?.backend === "llama.cpp" ? { backend: "llama.cpp" } : {}),
     ...(job.error ? { error: job.error } : {}),
+    ...(job.status === "failed" && job.upstreamStatus ? { upstreamStatus: job.upstreamStatus } : {}),
+    ...(job.status === "failed" && job.ollamaError ? { ollamaError: job.ollamaError } : {}),
   });
 }
 
-function isLoopbackRequest(req)
-{
-  const address = req.socket.remoteAddress || "";
-  return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
-}
-
-async function handleOllamaConfig(req, res)
-{
-  if (req.method === "GET")
-  {
-    sendJson(res, 200, { ollamaBase });
-    return;
-  }
-
-  if (req.method !== "POST")
-  {
-    sendJson(res, 405, { error: "Method not allowed" });
-    return;
-  }
-
-  if (!isLoopbackRequest(req))
-  {
-    sendJson(res, 403, { error: "Changing the Ollama instance is allowed only from the local machine." });
-    return;
-  }
-
-  const body = await readBody(req);
-  let payload;
-  try
-  {
-    payload = JSON.parse(body.toString("utf8"));
-  } catch
-  {
-    sendJson(res, 400, { error: "Invalid JSON configuration." });
-    return;
-  }
-
-  try
-  {
-    ollamaBase = normalizeOllamaBase(payload?.ollamaBase);
-    await appendLogSafely({ source: "config", event: "ollama_base_changed", ollamaBase });
-    sendJson(res, 200, { ollamaBase });
-  } catch (error)
-  {
-    sendJson(res, 400, { error: error.message || "Invalid Ollama instance." });
-  }
-}
-
-const handleStorage = require("./storage-api").createStorageApi({ readBody, log: appendLogSafely });
+const DATA_FILE = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite");
+// Check the actual service account before listening, rather than presenting a
+// working chat UI whose saves/logging fail because only an SSH user has access.
+require("./startup-permissions").checkStartupPermissions({ codeDirectory: __dirname, dataFile: DATA_FILE, logFile: LOG_FILE });
+const handleStorage = require("./storage-api").createStorageApi({ readBody, log: appendLogSafely, filename: DATA_FILE });
+const inferenceTurns = require("./inference-turns").createInferenceTurns({
+  configuration: getInferenceConfiguration,
+  isActive: (id) => [...chatJobs.values()].some((job) => job.turnId === id && job.status === "running"),
+});
 
 const server = http.createServer(async (req, res) =>
 {
   // Storage owns its security policy, including OPTIONS, before proxy CORS.
-  if (req.url.split("?")[0].startsWith("/api/storage/"))
+  if (req.url.split("?")[0].startsWith("/api/storage/")
+    || ["/api/inference/config", "/api/ollama/config"].includes(req.url.split("?")[0]))
   {
     await handleStorage(req, res);
     return;
@@ -1057,15 +1064,49 @@ const server = http.createServer(async (req, res) =>
 
   try
   {
-    if (req.url.startsWith("/api/ollama/config"))
+    const route = req.url.split("?")[0];
+    if (route === "/api/inference/models" || route === "/api/inference/model")
     {
-      await handleOllamaConfig(req, res);
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== (route.endsWith("/models") ? "GET" : "POST")) { sendJson(res, 405, { error: "Method not allowed" }); return; }
+      const config = getInferenceConfiguration();
+      let model;
+      if (route.endsWith("/model")) {
+        try { model = JSON.parse((await readBody(req, 16384)).toString("utf8"))?.model; }
+        catch { sendJson(res, 400, { error: "Invalid model request." }); return; }
+        if (typeof model !== "string" || !model) { sendJson(res, 400, { error: "A model is required." }); return; }
+      }
+      const data = route.endsWith("/models") ? { models: await inferenceBackend.listModels(config.value) }
+        : await inferenceBackend.modelInfo(config.value, model);
+      sendJson(res, 200, { ...data, backend: config.value.backend, revision: config.revision });
       return;
     }
-
+    if (route === "/api/inference/turns")
+    {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+      let payload;
+      try { payload = JSON.parse((await readBody(req, 16384)).toString("utf8")); } catch { sendJson(res, 400, { error: "Invalid inference turn request." }); return; }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)
+        || typeof payload.id !== "string" || !TRACE_ID_PATTERN.test(payload.id) || typeof payload.model !== "string" || !payload.model
+        || (payload.revision !== undefined && (!Number.isSafeInteger(payload.revision) || payload.revision < 0))) {
+        sendJson(res, 400, { error: "Invalid inference turn request." }); return;
+      }
+      const snapshot = await inferenceTurns.create(payload.id, payload.model, payload.revision);
+      sendJson(res, 200, { id: payload.id, backend: snapshot.backend, model: snapshot.model, capabilities: snapshot.capabilities });
+      return;
+    }
+    if (/^\/api\/inference\/turns\/[a-f0-9-]{36}$/i.test(route))
+    {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.method !== "DELETE") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+      inferenceTurns.release(route.split("/").at(-1));
+      sendJson(res, 200, { released: true });
+      return;
+    }
     if (req.url.startsWith("/api/ollama/tags"))
     {
-      const response = await fetch(`${ollamaBase}/api/tags`);
+      const response = await fetch(`${getOllamaBase()}/api/tags`);
       const data = await response.json();
       sendJson(res, response.status, data);
       return;
@@ -1113,7 +1154,9 @@ const server = http.createServer(async (req, res) =>
       path: req.url.split("?")[0],
       message: errorDiagnostic(error),
     });
-    sendError(res, 500, "Unexpected server error. Check the server log and try again.", trace.requestId);
+    const expected = error.code === "INFERENCE_CONFIG_UNAVAILABLE" || error.code === "INFERENCE_INPUT";
+    sendError(res, expected ? error.statusCode || 503 : 500,
+      expected ? error.message : "Unexpected server error. Check the server log and try again.", trace.requestId);
   }
 });
 
@@ -1122,6 +1165,6 @@ server.on("close", handleStorage.close);
 server.listen(PORT, () =>
 {
   console.log(`Hypermania running at http://localhost:${PORT}`);
-  console.log(`Proxying Ollama API at ${ollamaBase}`);
+  console.log("Proxying Ollama API using shared inference configuration.");
   console.log(`Writing debug log to ${LOG_FILE}`);
 });

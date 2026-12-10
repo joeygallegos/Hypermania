@@ -15,6 +15,7 @@ function harness(keepWorking, beforeHeaders = false) {
   const jobs = new Map();
   const logs = [];
   const context = {
+    normalizeOllamaError: require("../public/ollama-errors").normalizeOllamaError,
     AbortController, TextDecoder, Date: { now: () => now },
     MAX_CHAT_JOB_RUNTIME_MS: 30 * 60 * 1000,
     MAX_CHAT_JOB_CHARS: 8 * 1024 * 1024,

@@ -56,7 +56,7 @@ test("thinking and answer phases survive silence and reset between sends", async
   const h = harness();
   h.context.beginGenerationMonitor();
   h.context.touchGeneration("thinking");
-  assert.equal(h.label(), "Receiving reasoning…");
+  assert.equal(h.label(), "Thinking…");
   h.advance(30000);
   await h.tick();
   assert.equal(h.label(), "Waiting for more reasoning — no new output for 30s");
@@ -88,7 +88,7 @@ test("health failures recover without claiming generation progress", async () =>
   await h.tick();
   await h.tick();
   h.context.touchGeneration("thinking");
-  assert.equal(h.label(), "Receiving reasoning…");
+  assert.equal(h.label(), "Thinking…");
 });
 
 test("a pending health check cannot overlap or overwrite recovery and later operations", async () => {
@@ -189,7 +189,7 @@ test("real stream polling handles empty polls, reasoning, reconnect, and answer 
   assert.equal(result.thinking, "considering");
   assert.equal(result.content, "answer");
   assert.ok(observations.includes("Waiting for Ollama — no model output yet (10s)"));
-  assert.ok(observations.includes("Receiving reasoning…"));
+  assert.ok(observations.includes("Thinking…"));
   assert.ok(observations.includes("Reconnecting to response…"));
   assert.ok(observations.includes("Waiting for more reasoning — no new output for 10s"));
   assert.equal(h.label(), "Generating answer…");
@@ -197,5 +197,187 @@ test("real stream polling handles empty polls, reasoning, reconnect, and answer 
 
 test("stream completion stops the monitor before fallback and saving", () => {
   // Guard the integration ordering; timer behavior itself is exercised above.
-  assert.match(source, /await streamChat\([^\n]+\);\s*\/\/[^\n]+\n\s*stopGenerationMonitor\(\);\s*if \(!reply\)/);
+  assert.match(source, /await streamChat\([^\n]+\);\s*\}\s*\/\/[^\n]+\n\s*stopGenerationMonitor\(\);\s*if \(!reply && !recovered\?\.answer\)/);
+});
+
+test("thinking preview waits for complete prose, retains it between sentences, and limits cadence", () => {
+  const h = harness();
+  h.context.beginGenerationMonitor();
+  h.context.touchGeneration("thinking", "Compare the ");
+  assert.equal(h.label(), "Thinking…");
+  h.context.touchGeneration("thinking", "layout constraints.");
+  assert.equal(h.label(), "Thinking: Compare the layout constraints.");
+  h.advance(500);
+  h.context.touchGeneration("thinking", " Check the sidebar. Check the composer. Now consider");
+  assert.equal(h.label(), "Thinking: Compare the layout constraints.");
+  h.advance(1499);
+  h.context.renderGenerationStatus();
+  assert.equal(h.label(), "Thinking: Compare the layout constraints.");
+  h.advance(1);
+  h.context.renderGenerationStatus();
+  assert.equal(h.label(), "Thinking: Check the composer.");
+  h.advance(2000);
+  h.context.touchGeneration("thinking", " the messages.");
+  assert.equal(h.label(), "Thinking: Now consider the messages.");
+});
+
+test("preview skips code and markup, retaining fence state across chunks and long blocks", () => {
+  const h = harness();
+  h.context.beginGenerationMonitor();
+  for (const text of ["`", "`", "`js\n", "This looks like prose. ".repeat(400) + "\n", "`", "``\n"]) {
+    h.context.touchGeneration("thinking", text);
+  }
+  assert.equal(h.label(), "Thinking…");
+  h.context.touchGeneration("thinking", "<img src=x onerror=alert(1)> Hidden markup. a = b; Code. ");
+  assert.equal(h.label(), "Thinking…");
+  h.context.touchGeneration("thinking", "Compare the available space.");
+  assert.equal(h.label(), "Thinking: Compare the available space.");
+});
+
+test("shorter nested fences cannot expose code, even when every marker arrives separately", () => {
+  for (const marker of ["`", "~"]) {
+    const h = harness();
+    h.context.beginGenerationMonitor();
+    const code = `${marker.repeat(4)}text\n${marker.repeat(3)}\nHidden code sentence.\n${marker.repeat(3)}\n`;
+    for (const character of code) h.context.touchGeneration("thinking", character);
+    assert.equal(h.label(), "Thinking…");
+    assert.equal(h.state.generationSession.preview.candidate, "");
+    for (const character of `  ${marker.repeat(5)} \t\n`) h.context.touchGeneration("thinking", character);
+    h.context.touchGeneration("thinking", "Compare the available space.");
+    assert.equal(h.label(), "Thinking: Compare the available space.");
+  }
+});
+
+test("inline markers and invalid closing lines keep fenced content suppressed", () => {
+  const h = harness();
+  h.context.beginGenerationMonitor();
+  for (const text of [
+    "```js\nconst marker = \"```\";\n// First code sentence. Second code sentence.\n",
+    "``` trailing text\nStill inside code.\n",
+    "    ```\nIndented marker cannot close this block.\n",
+    "~~~\nA different marker cannot close this block.\n",
+  ]) {
+    h.context.touchGeneration("thinking", text);
+    assert.equal(h.state.generationSession.preview.candidate, "");
+    assert.equal(h.label(), "Thinking…");
+  }
+  h.context.touchGeneration("thinking", "```\r");
+  h.context.touchGeneration("thinking", "\nCompare the sidebar.");
+  assert.equal(h.label(), "Thinking: Compare the sidebar.");
+});
+
+test("preview bounds unfinished input and long display text, including non-English sentences", () => {
+  const h = harness();
+  h.context.beginGenerationMonitor();
+  h.context.touchGeneration("thinking", "x".repeat(100000));
+  assert.ok(h.state.generationSession.preview.buffer.length <= 2048);
+  h.context.touchGeneration("thinking", ".");
+  assert.equal(h.label(), "Thinking…");
+  h.context.touchGeneration("thinking", "画面の幅を確認します。次に余白を確認します！");
+  assert.equal(h.label(), "Thinking: 次に余白を確認します！");
+  h.advance(2000);
+  h.context.touchGeneration("thinking", "Compare " + "the available space ".repeat(30) + ".");
+  const excerpt = h.label().slice("Thinking: ".length);
+  assert.ok(Array.from(excerpt).length <= 161);
+  assert.ok(excerpt.endsWith("…"));
+  assert.ok(!excerpt.endsWith(" …"));
+});
+
+test("activity preview yields to lifecycle warnings, cannot regress answers, and resets per send", () => {
+  const h = harness();
+  h.context.beginGenerationMonitor();
+  h.context.touchGeneration("thinking", "Compare the widths.");
+  h.state.stopRequested = true;
+  h.context.setBusy(true, "Stopping response…");
+  h.context.touchGeneration("thinking", "Inspect the remaining controls.");
+  assert.equal(h.label(), "Stopping response…");
+  h.state.stopRequested = false;
+  h.state.generationSession.reconnecting = true;
+  h.context.setBusy(true, "Reconnecting to response…");
+  h.advance(2000);
+  h.context.renderGenerationStatus();
+  assert.equal(h.label(), "Reconnecting to response…");
+  h.state.generationSession.reconnecting = false;
+  h.state.generationPingFailures = 2;
+  h.context.renderGenerationStatus();
+  assert.match(h.label(), /^Cannot reach Ollama/);
+  h.state.generationPingFailures = 0;
+  h.advance(8000);
+  h.context.renderGenerationStatus();
+  assert.match(h.label(), /^Waiting for more reasoning/);
+  h.context.touchGeneration("answer");
+  assert.equal(h.state.generationSession.preview, null);
+  h.context.touchGeneration("thinking", "This late sentence must not appear.");
+  assert.equal(h.label(), "Generating answer…");
+  h.context.endGenerationMonitor("Stopped.");
+  h.context.touchGeneration("thinking", "Old output.");
+  assert.equal(h.label(), "Stopped.");
+  h.context.beginGenerationMonitor();
+  h.context.touchGeneration("thinking", "An incomplete new thought");
+  assert.equal(h.label(), "Thinking…");
+});
+
+async function runThinkingStream(h, chunks, renderOutput = true) {
+  let index = 0;
+  let offset = 0;
+  let creations = 0;
+  const observed = [];
+  Object.assign(h.context, {
+    buildRequestBody: (_model, messages) => ({ messages }), traceHeaders: () => ({}),
+    makeConversationId: () => "test-preview-stage",
+    CHAT_JOB_HIDDEN_POLL_MS: 2000, CHAT_JOB_POLL_MS: 400,
+    CHAT_JOB_FETCH_TIMEOUT_MS: 15000, AbortController,
+    cleanThinkingText: (text) => text,
+    setTimeout: (callback, ms) => { if (ms < 15000) queueMicrotask(callback); return 1; },
+    clearTimeout() {},
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    fetch: async (url) => {
+      if (url === "/api/chat/jobs") {
+        creations++;
+        return { ok: true, json: async () => ({ id: "job" }) };
+      }
+      observed.push(h.label());
+      const data = chunks[index++];
+      h.advance(2000);
+      offset += data.length;
+      return { ok: true, json: async () => ({ data, offset, status: index === chunks.length ? "complete" : "running" }) };
+    },
+  });
+  vm.runInContext(streamSource, h.context);
+  h.context.beginGenerationMonitor();
+  const result = await h.context.streamChat("mock-model", [], true, {}, renderOutput);
+  observed.push(h.label());
+  return { result, observed, creations };
+}
+
+test("stream batches coalesce to latest prose and trailing reasoning cannot revive an answer preview", async () => {
+  const h = harness();
+  const line = (message) => JSON.stringify({ message }) + "\n";
+  const first = "Compare the sidebar.";
+  const latest = "Compare the message area.";
+  const late = "Late reasoning should remain hidden.";
+  const { result, observed, creations } = await runThinkingStream(h, [
+    line({ thinking: first }) + line({ thinking: latest }),
+    line({ content: "The answer." }) + JSON.stringify({ message: { thinking: late } }),
+  ]);
+  assert.ok(observed.includes(`Thinking: ${latest}`));
+  assert.ok(!observed.includes(`Thinking: ${first}`));
+  assert.ok(!observed.includes(`Thinking: ${late}`));
+  assert.equal(observed.at(-1), "Generating answer…");
+  assert.equal(result.thinking, first + latest + late);
+  assert.equal(result.content, "The answer.");
+  assert.equal(creations, 1);
+});
+
+test("unterminated final reasoning record is previewed and hidden follow-up streams stay silent", async () => {
+  const data = JSON.stringify({ message: { thinking: "Compare the final constraint." } });
+  const visible = harness();
+  const result = await runThinkingStream(visible, [data]);
+  assert.equal(result.observed.at(-1), "Thinking: Compare the final constraint.");
+  const hidden = harness();
+  const followup = await runThinkingStream(hidden, [data], false);
+  assert.ok(!followup.observed.some((label) => label?.startsWith("Thinking")));
+  assert.equal(hidden.state.generationSession.phase, "waiting");
+  assert.equal(hidden.state.generationSession.preview.candidate, "");
+  assert.equal(followup.result.thinking, "Compare the final constraint.");
 });

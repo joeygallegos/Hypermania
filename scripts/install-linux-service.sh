@@ -106,7 +106,12 @@ tar -C "$SOURCE_DIR" \
 # KaTeX is a runtime dependency used by the browser through Hypermania's local
 # static route. Install production packages before locking down ownership.
 npm ci --omit=dev --prefix "$INSTALL_DIR"
-chown -R root:root "$INSTALL_DIR"
+# The service must read code copied from checkouts with restrictive modes.
+# Keep root ownership and remove group write access; only runtime paths below
+# become service-owned. Never broaden access on parent directories outside the app.
+chown -R root:"$SERVICE_USER" "$INSTALL_DIR"
+find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o -type d -exec chmod g+rx,g-w {} +
+find "$INSTALL_DIR" -path "$INSTALL_DIR/data" -prune -o -type f -exec chmod g+r,g-w {} +
 # Keep private runtime data writable without granting write access to app code.
 # The source archive excludes data, and this directory survives code updates.
 install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0700 "$INSTALL_DIR/data"

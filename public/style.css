@@ -1846,9 +1846,21 @@ button.secondary {
   line-height: 1.6;
 }
 .chat-page .error-box {
+  flex: 0 0 auto;
+}
+.chat-page .error-box .error-actions button {
+  flex-basis: 125px;
+  padding-inline: 8px;
+}
+.chat-page .error-explanation {
   max-height: min(180px, 25dvh);
   overflow: auto;
-  flex: 0 0 auto;
+}
+.chat-page .error-box:not([hidden]) + .conversation-viewport {
+  min-height: 0;
+}
+.chat-page .error-box:not([hidden]) + .conversation-viewport .messages {
+  min-height: 0;
 }
 .chat-page .jump-to-latest {
   position: absolute;
@@ -1876,6 +1888,11 @@ button.secondary {
   justify-self: start;
 }
 
+@media (min-width: 1440px) {
+  .chat-page .message-bubble {
+    max-width: min(1200px, 84%);
+  }
+}
 #historyDialog {
   width: min(440px, 100vw - 24px);
   max-height: calc(100dvh - 24px);
@@ -2020,6 +2037,18 @@ button.secondary {
   overflow-x: auto;
   overflow-y: hidden;
   padding-block: 0.2rem;
+}
+
+.ollama-error-details {
+  min-width: 0;
+}
+.ollama-error-details summary {
+  cursor: pointer;
+}
+.ollama-error-details pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.84rem;
 }
 
 /*# sourceMappingURL=style.css.map */

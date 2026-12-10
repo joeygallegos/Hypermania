@@ -5,9 +5,10 @@ const { DatabaseSync } = require("node:sqlite");
 const { isValidHistoryMessage, isValidConversationSummary } = require("./public/chat-history");
 const { isValidDocumentContext } = require("./public/document-context");
 const { isValidPromptCollection } = require("./public/prompt-library");
+const { normalizeConfig } = require("./inference-config");
 
 const DEFAULT_PREFERENCES = {
-  model: "", thinkMode: "auto", contextSize: "8192",
+  model: "", llamaCppModel: "", thinkMode: "auto", contextSize: "8192",
   systemInstruction: "Always respond in English unless the user asks for another language.", keepWorking: "true",
 };
 const CHUNK_CHARS = 4 * 1024 * 1024;
@@ -34,7 +35,7 @@ function validPreferences(values) {
   return values && typeof values === "object" && !Array.isArray(values)
     && Object.keys(values).every((key) => Object.hasOwn(DEFAULT_PREFERENCES, key))
     && Object.entries(values).every(([key, value]) => typeof value === "string" && (
-      key === "model" ? value.length <= 255
+      key === "model" || key === "llamaCppModel" ? value.length <= 255
         : key === "systemInstruction" ? value.length <= 4000
           : key === "thinkMode" ? ["auto", "off", "on", "low", "medium", "high"].includes(value)
             : key === "contextSize" ? ["4096", "8192", "16384", "32768"].includes(value)
@@ -97,12 +98,16 @@ function openStorage(filename) {
   function settings(name) {
     const row = db.prepare("SELECT revision,value FROM settings WHERE name=?").get(name);
     return row ? { revision: row.revision, value: JSON.parse(row.value) }
-      : { revision: 0, value: name === "preferences" ? { ...DEFAULT_PREFERENCES } : [] };
+      : { revision: 0, value: name === "inference" ? null : name === "preferences" ? { ...DEFAULT_PREFERENCES } : [] };
   }
   function saveSettings(name, payload) {
     check(onlyKeys(payload, ["revision", "value", "mutationId"]));
     check(validRevision(payload?.revision));
-    check(name === "preferences" ? validPreferences(payload.value) : isValidPromptCollection(payload.value));
+    check(["preferences", "prompts", "inference"].includes(name));
+    if (name === "inference") {
+      try { payload = { ...payload, value: normalizeConfig(payload.value) }; }
+      catch (error) { throw new StorageError(400, error.message); }
+    } else check(name === "preferences" ? validPreferences(payload.value) : isValidPromptCollection(payload.value));
     return mutate({ ...payload, operation: name }, () => {
       const current = settings(name);
       check(current.revision === payload.revision, "Saved data changed in another browser. Copy your edits and reload before saving.", 409);

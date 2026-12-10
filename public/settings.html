@@ -10,8 +10,9 @@
     <main class="shell settings-shell">
       <section class="hero">
         <h1 class="brand-logo" data-text="HYPERMANIA" aria-label="Hypermania">HYPERMANIA</h1>
-        <a class="secondary nav-link" href="/">Back to chat</a>
+        <a class="secondary nav-link" href="/">Open chat</a>
       </section>
+      <p class="hint">If you opened Settings from chat, close this tab or switch to the original chat tab to return to your unsent draft. Open chat starts another chat view.</p>
 
       <section class="panel settings-page">
         <div class="page-head">
@@ -25,19 +26,31 @@
         <div class="settings-group">
           <h3>Connection</h3>
           <div class="instance-setting">
-            <label for="ollamaBase">Ollama instance</label>
+            <label for="inferenceBackend">Backend</label>
+            <select id="inferenceBackend" aria-describedby="ollamaBaseHint">
+              <option value="ollama">Ollama</option>
+              <option value="llama.cpp">llama.cpp</option>
+            </select>
+            <label for="ollamaBase">Ollama endpoint</label>
             <div class="row instance-row">
               <input id="ollamaBase" type="url" inputmode="url" autocomplete="url" spellcheck="false" placeholder="http://127.0.0.1:11434" />
-              <button id="saveOllamaBase" type="button" class="secondary">Connect</button>
+            </div>
+            <label for="llamaCppBase">llama.cpp endpoint</label>
+            <div class="row instance-row">
+              <input id="llamaCppBase" type="url" inputmode="url" autocomplete="url" spellcheck="false" placeholder="http://127.0.0.1:8080" />
+            </div>
+            <div class="settings-actions">
+              <button id="saveOllamaBase" type="button" class="secondary" disabled>Save connection</button>
+              <button id="reloadInferenceConfig" type="button" class="secondary">Reload connection</button>
             </div>
             <div id="ollamaBaseHint" class="hint">Loading configured endpoint…</div>
-            <p class="hint">Connection changes last until Hypermania restarts. The server configuration controls the startup connection.</p>
+            <p class="hint">Save the backend and both endpoints together. Only the local machine can change connection settings. Current turns keep their starting connection. There is no automatic failover.</p>
           </div>
 
           <div class="setting-block">
             <div class="setting-label">Active model</div>
             <div id="activeModel" class="model-meta-summary">Loading models…</div>
-            <div id="activeModelHint" class="hint">Change the active model from the chat page.</div>
+            <div id="activeModelHint" class="hint">Choose the model in chat. Each backend remembers its own model selection on this server.</div>
             <button id="refreshModels" type="button" class="secondary">Refresh models</button>
           </div>
 
@@ -45,9 +58,9 @@
           <p class="hint">Saved chats, prompts, and preferences are shared by everyone using this server.</p>
           <p><button id="reloadPreferences" type="button" class="secondary">Reload preferences</button></p>
           <p class="hint">Thinking and context changes are saved automatically for future messages.</p>
-          <label>
-            Thinking
-            <select id="thinkMode">
+          <div class="setting-block">
+            <label for="thinkMode">Thinking</label>
+            <select id="thinkMode" aria-describedby="thinkHint">
               <option value="auto">Auto</option>
               <option value="off">Off</option>
               <option value="on">On</option>
@@ -56,18 +69,18 @@
               <option value="high">High</option>
             </select>
             <div class="hint think-hint" id="thinkHint">Loading model options…</div>
-          </label>
+          </div>
 
-          <label>
-            Context length
-            <select id="contextSize">
+          <div class="setting-block">
+            <label for="contextSize">Context length</label>
+            <select id="contextSize" aria-describedby="contextHint">
               <option value="4096">4k</option>
               <option value="8192">8k</option>
               <option value="16384">16k</option>
               <option value="32768">32k</option>
             </select>
-            <div class="hint think-hint">How much conversation and document text the model can consider. Larger values use more GPU memory.</div>
-          </label>
+            <div class="hint think-hint" id="contextHint">How much conversation and document text the model can consider. Larger values use more GPU memory.</div>
+          </div>
 
           <div class="setting-block">
             <label for="systemInstruction">System instruction</label>

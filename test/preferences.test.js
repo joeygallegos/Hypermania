@@ -105,3 +105,23 @@ test("a delayed reload cannot replace a preference write acknowledged after that
   assert.equal(preferences.getSystemInstruction(), "Newer");
   assert.equal(await preferences.setKeepWorking(false), true);
 });
+
+test("backend model selections persist independently and legacy model callers still address Ollama", async (t) => {
+  const f = setup(t);
+  const first = f.page().preferences;
+  await first.ready;
+  await first.setModel("old-ollama-model");
+  assert.equal(first.getModel("llama.cpp"), "");
+  await first.setModel("cpp-model", "llama.cpp");
+  await first.setModel("new-ollama-model", "ollama");
+  const second = f.page().preferences;
+  await second.ready;
+  assert.equal(second.getModel(), "new-ollama-model");
+  assert.equal(second.getModel("ollama"), "new-ollama-model");
+  assert.equal(second.getModel("llama.cpp"), "cpp-model");
+  await second.setModel("cpp-second", "llama.cpp");
+  assert.equal(await first.setModel("stale", "ollama"), false);
+  await first.reload();
+  assert.equal(first.getModel("llama.cpp"), "cpp-second");
+  assert.equal(first.getModel("ollama"), "new-ollama-model");
+});

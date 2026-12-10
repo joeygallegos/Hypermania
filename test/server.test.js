@@ -191,6 +191,20 @@ if (tool === "pdfinfo") {
         res.end(JSON.stringify({ error: "PRIVATE_PROMPT_SENTINEL PRIVATE_FILENAME_SENTINEL.pdf PRIVATE_ANSWER_SENTINEL" }));
         return;
       }
+      const errorCase = lastChatRequest.messages?.at(-1)?.content;
+      if (["html-error", "oversized-error", "long-error"].includes(errorCase)) {
+        res.writeHead(500, { "Content-Type": errorCase === "html-error" ? "text/html" : "application/json" });
+        res.end(errorCase === "html-error" ? "<html>PRIVATE_PROXY_BODY</html>"
+          : JSON.stringify({ error: "A".repeat(errorCase === "long-error" ? 4000 : 70 * 1024) }));
+        return;
+      }
+      if (lastChatRequest.messages?.at(-1)?.content === "stream-failure") {
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.write('{"error":"PRIVATE_STREAM');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        res.end('_ERROR"}');
+        return;
+      }
       if (lastChatRequest.messages?.at(-1)?.content === "delayed-headers") {
         await new Promise((resolve) => setTimeout(resolve, 75));
       }
@@ -574,7 +588,7 @@ test("allows Ollama to prepare a response before sending headers", async () => {
   assert.match(job.data, /world/);
 });
 
-test("correlates a failed send without exposing diagnostics or forwarding trace metadata", async () => {
+test("correlates a failed send without logging diagnostics or forwarding trace metadata", async () => {
   const threadId = randomUUID();
   const requestId = randomUUID();
   const payload = {
@@ -618,7 +632,8 @@ test("upstream HTTP error bodies never enter lifecycle logs", async () => {
   const entry = await waitForLogEntry(requestId, (item) => item.source === "chat_job" && item.event === "finished");
   assert.equal(entry.error, "upstream_http_error");
   assert.equal(entry.upstreamStatus, 422);
-  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_PROMPT_SENTINEL|PRIVATE_FILENAME_SENTINEL|PRIVATE_ANSWER_SENTINEL/);
+  assert.match(failed.ollamaError, /PRIVATE_PROMPT_SENTINEL/);
+  assert.doesNotMatch(failed.error, /PRIVATE_PROMPT_SENTINEL/);
   const logText = await fs.promises.readFile(logFile, "utf8");
   assert.doesNotMatch(logText, /PRIVATE_PROMPT_SENTINEL|PRIVATE_FILENAME_SENTINEL|PRIVATE_ANSWER_SENTINEL/);
 });
@@ -691,6 +706,29 @@ test("reports the configured Ollama endpoint", async () => {
   const response = await fetch(`${appBase}/api/ollama/config`);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ollamaBase: mockOllamaBase });
+});
+
+test("inference configuration routes before CORS and drives the live Ollama proxy", async () => {
+  const headers = { "Content-Type": "application/json", "X-Hypermania-Storage": "1" };
+  const current = await (await fetch(`${appBase}/api/inference/config`, { headers })).json();
+  assert.equal(current.value.ollamaBase, mockOllamaBase);
+  const rejected = await fetch(`${appBase}/api/inference/config`, { method: "OPTIONS" });
+  assert.equal(rejected.status, 405);
+  assert.equal(rejected.headers.get("Access-Control-Allow-Origin"), null);
+  const offline = "http://127.0.0.1:1";
+  const saved = await fetch(`${appBase}/api/inference/config`, { method: "PUT", headers,
+    body: JSON.stringify({ revision: current.revision, mutationId: randomUUID(), value: { ...current.value, ollamaBase: offline } }) });
+  assert.equal(saved.status, 200);
+  const updated = await saved.json();
+  try {
+    assert.deepEqual(await (await fetch(`${appBase}/api/ollama/config`)).json(), { ollamaBase: offline });
+    assert.equal((await fetch(`${appBase}/api/ollama/tags`)).status, 500);
+  } finally {
+    const restored = await fetch(`${appBase}/api/inference/config`, { method: "PUT", headers,
+      body: JSON.stringify({ revision: updated.revision, mutationId: randomUUID(), value: current.value }) });
+    assert.equal(restored.status, 200);
+  }
+  assert.equal((await fetch(`${appBase}/api/ollama/tags`)).status, 200);
 });
 
 test("rejects malformed PDF uploads without invoking external tools", async () => {
@@ -825,4 +863,29 @@ test("storage routes reject cross-origin traffic, simple forms, invalid methods,
   assert.equal((await storageRequest("conversations/%2e%2e%2fprivate")).status, 400);
   assert.equal((await storageRequest("chunks/owner/blob/0", "PUT", { content: "A".repeat(5 * 1024 * 1024) })).status, 413);
   assert.equal((await fetch(`${appBase}/data/hypermania.sqlite`)).status, 404);
+});
+
+
+test("a split streaming Ollama error without a final newline fails the job and stays out of logs", async () => {
+  const { id, requestId } = await startChatJob("stream-failure");
+  const failed = await waitForChatJob(id, (job) => job.status === "failed");
+  assert.equal(failed.ollamaError, "PRIVATE_STREAM_ERROR");
+  const entry = await waitForLogEntry(requestId, (item) => item.source === "chat_job" && item.event === "finished");
+  assert.equal(entry.error, "upstream_stream_error");
+  assert.doesNotMatch(await fs.promises.readFile(logFile, "utf8"), /PRIVATE_STREAM_ERROR/);
+});
+
+
+test("failed jobs retain their HTTP status when details are unreadable and bound readable details", async () => {
+  for (const prompt of ["html-error", "oversized-error", "long-error"]) {
+    const { id } = await startChatJob(prompt);
+    const failed = await waitForChatJob(id, (job) => job.status === "failed");
+    assert.equal(failed.upstreamStatus, 500);
+    if (prompt === "long-error") {
+      assert.equal(failed.ollamaError.length, 2000);
+      assert.match(failed.ollamaError, /Details truncated/);
+    } else assert.equal(failed.ollamaError, undefined);
+    const response = await fetch(`${appBase}/api/chat/jobs/${id}`);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  }
 });

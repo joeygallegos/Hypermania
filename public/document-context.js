@@ -20,7 +20,7 @@
   const DEFAULT_MAX_TEXT_CHARS = 24000;
   const DOCUMENT_KEYS = new Set(["id", "name", "pages"]);
   const PAGE_KEYS = new Set(["number", "text", "image"]);
-  const MESSAGE_KEYS = new Set(["role", "content", "images", "thinking", "model", "documentIds"]);
+  const MESSAGE_KEYS = new Set(["role", "content", "images", "thinking", "model", "backend", "documentIds"]);
   const STOP_WORDS = new Set([
     "about", "after", "also", "and", "are", "but", "can", "could", "does", "for", "from",
     "have", "into", "its", "page", "pages", "please", "that", "the", "their", "this", "was",
@@ -81,6 +81,7 @@
       || message.images.some((image) => typeof image !== "string") || message.role !== "user")) return false;
     if (message.documentIds !== undefined && (message.role !== "user" || !isValidDocumentIds(message.documentIds))) return false;
     if (message.thinking !== undefined && (message.role !== "assistant" || typeof message.thinking !== "string")) return false;
+    if (message.backend !== undefined && (message.role !== "assistant" || !["ollama", "llama.cpp"].includes(message.backend))) return false;
     return message.model === undefined
       || (message.role === "assistant" && isBoundedString(message.model, 255));
   }
@@ -112,6 +113,59 @@
   function lexicalScore(page, documentName, terms) {
     const haystack = `${documentName}\n${page.text}`.toLowerCase();
     return terms.reduce((score, term) => score + (haystack.includes(term) ? 1 : 0), 0);
+  }
+
+  function pageExcerpt(text, limit, terms) {
+    if (!limit || text.length <= limit || !terms.length) return text.slice(0, limit);
+
+    // Query terms contain only letters/digits. A case-insensitive literal
+    // search keeps each match's offsets in the original Unicode source.
+    const matches = [];
+    const candidates = new Set([0]);
+    let matchedTerms = 0;
+    for (const term of terms) {
+      if (term.length > limit) continue;
+      const pattern = new RegExp(term, "giu");
+      let found = false;
+      for (const match of text.matchAll(pattern)) {
+        found = true;
+        matches.push({ term, start: match.index, end: match.index + match[0].length });
+        const lead = Math.min(Math.floor(limit / 4), limit - match[0].length);
+        candidates.add(Math.max(0, Math.min(match.index - lead, text.length - limit)));
+      }
+      if (found) matchedTerms += 1;
+    }
+    const starts = matches.sort((a, b) => a.start - b.start);
+    const ends = [...matches].sort((a, b) => a.end - b.end);
+
+    // Sweep the windows and count distinct query terms they fully contain.
+    // Repeating one word cannot beat coverage of several different terms.
+    // Keep the earliest passage on ties, including the page prefix.
+    const counts = new Map();
+    let bestStart = 0;
+    let bestCount = 0;
+    let before = 0;
+    let through = 0;
+    for (const start of [...candidates].sort((a, b) => a - b)) {
+      // Include new matches before removing those left of the window. A
+      // match that starts before it also ends before its far edge.
+      while (ends[through]?.end <= start + limit) {
+        const { term } = ends[through++];
+        counts.set(term, (counts.get(term) || 0) + 1);
+      }
+      while (starts[before]?.start < start) {
+        const { term } = starts[before++];
+        const count = counts.get(term) - 1;
+        if (count) counts.set(term, count);
+        else counts.delete(term);
+      }
+      if (counts.size > bestCount) {
+        bestStart = start;
+        bestCount = counts.size;
+      }
+      if (bestCount === matchedTerms) break;
+    }
+    return text.slice(bestStart, bestStart + limit);
   }
 
   function selectDocumentPages({
@@ -158,10 +212,26 @@
     // With no lexical or explicit match, stable source order supplies a useful
     // preview instead of sending no context for broad requests such as “summarize”.
     const selected = candidates.slice(0, pageLimit);
+    // Give each selected text page a share before spending the remainder.
+    // Short pages keep their full text and free budget for longer passages.
+    const textLengths = selected.map((page) => page.text.length).filter(Boolean).sort((a, b) => a - b);
     let remainingChars = textLimit;
+    let remainingPages = textLengths.length;
+    for (const length of textLengths) {
+      if (length * remainingPages > remainingChars) break;
+      remainingChars -= length;
+      remainingPages -= 1;
+    }
+    const share = remainingPages ? Math.floor(remainingChars / remainingPages) : textLimit;
+    let spareChars = remainingPages ? remainingChars % remainingPages : 0;
     return selected.map((page) => {
-      const text = page.text.slice(0, remainingChars);
-      remainingChars -= text.length;
+      let limit = share;
+      if (page.text.length > share && spareChars > 0) {
+        // Use rank order to break ties when an even split leaves extra chars.
+        limit += 1;
+        spareChars -= 1;
+      }
+      const text = pageExcerpt(page.text, limit, terms);
       const { documentIndex, pageIndex, ...publicPage } = page;
       return { ...publicPage, text };
     });
