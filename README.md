@@ -101,7 +101,7 @@ For API clients, `GET /api/inference/models` and `POST /api/inference/model` (JS
 ## Using Hypermania
 
 - Hypermania reads models and capabilities from the selected backend. Ollama capability annotations query `/api/show` directly; each new turn still validates availability against a fresh model list. If optional capability lookup fails, installed Ollama models can continue text-only turns with image input and explicit thinking controls disabled until support can be verified. Open the compact model summary in the conversation header to change the model/thinking level or inspect capabilities. If Ollama is unavailable or has no installed models, the chat shows **Refresh models** and preserves your draft; Send stays disabled until an installed model is available.
-- The chat fits the available viewport, including short windows. The message editor grows as you type within a height limit; **Expand/Collapse** provides more room for long prompts. **Stop** replaces Send during active model work. On small screens, **Menu** holds navigation and **Chats** opens history without leaving the conversation. **Read** toggles reading mode, which reduces chrome and hides the desktop history panel while keeping its Chats action available.
+- The chat gives the composer priority in short windows. The message editor grows as you type within a height limit, and **Expand/Collapse** provides more room for long prompts. **Stop** replaces Send during active model work. On small screens, **Menu** holds navigation and **Chats** opens history without leaving the conversation. **Read** toggles reading mode, which reduces chrome and hides the desktop history panel while keeping its Chats action available.
 - On screens at least 1,440 pixels wide, both sent and received messages can grow to 1,200 pixels, within the available conversation space. Short messages stay compact.
 - **Settings** opens in a separate tab to preserve the current draft and generation. Switch back to the original chat tab to resume that draft. **Open chat** in Settings opens another chat view. Thinking and context changes save automatically. The system instruction shows unsaved/saved feedback and requires **Save instruction**. Changes apply between sends, including the system instruction used by follow-up model stages.
 - Scroll up to read earlier output without being pulled back by new chunks. Choose **Latest** to resume following the response. The **?** control provides keyboard and Keep working help by touch or keyboard.
@@ -238,6 +238,14 @@ npm run test:surface
 These checks protect the intended mobile hierarchy, attachment and recovery controls, progress labels, accessibility attributes, and isolated logging configuration. They do not replace a real-browser layout test.
 
 Run `npm run test:browser` with Playwright and Microsoft Edge available. If Playwright is installed outside the project, set `HYPERMANIA_PLAYWRIGHT` to its module directory. The runner uses isolated headless Edge sessions, a temporary database, and mock Ollama and llama.cpp endpoints. It covers backend switching with a preserved draft, mobile recovery controls, chat and prompt save conflicts, shared settings, and browser imports. Reload checks cover the leave-page guard, live streaming, polishing, Stop with a pending image, reuse of stored attachments, missing-job recovery after model discovery, and save replay after a concurrent edit or deletion.
+
+To explore the UI with Bombadil, start a separate Hypermania instance on port 3000 with `HYPERMANIA_DATA_FILE` pointing to a temporary database and the inference endpoints pointing to a test backend. Bombadil can click controls that change stored data. Run with Chrome installed on Linux or Apple silicon macOS. On Windows, run the browser and the test instance in WSL.
+
+```bash
+npx bombadil browser test --headless --time-limit=5m --output-path ./bombadil-run http://localhost:3000
+```
+
+Use `npx bombadil browser inspect ./bombadil-run` to review the actions and screenshots. Bombadil checks for browser errors during exploration. Verify usability issues in a browser, and open Settings and the prompt library separately because their chat links open new tabs.
 
 ## Project layout
 

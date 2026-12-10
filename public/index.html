@@ -106,6 +106,7 @@
           <button id="jumpToLatest" class="secondary jump-to-latest" type="button" hidden>Latest ↓</button>
         </div>
         <div class="composer">
+          <p id="responseNotice" class="response-notice" hidden></p>
           <div id="attachmentTray" class="attachment-tray" hidden>
             <div id="dropzone" class="dropzone compact" tabindex="0" role="button"
               aria-label="Drop images or PDF files here or click to browse; paste images into the message box">
@@ -118,7 +119,6 @@
             </div>
             <div id="preview" class="preview"></div>
           </div>
-          <p id="responseNotice" class="response-notice" hidden></p>
           <label class="composer-field">
             <span class="visually-hidden">Message</span>
             <textarea id="prompt" rows="1" aria-describedby="requestHelpText"
@@ -128,17 +128,17 @@
           <div class="composer-actions">
             <button id="attachmentToggle" type="button" class="secondary attachment-toggle" aria-expanded="false"
               aria-controls="attachmentTray">+ Add images or PDF</button>
+            <button id="expandComposer" class="secondary" type="button" aria-expanded="false" aria-controls="prompt">Expand</button>
+            <button id="stopResponse" class="secondary" type="button" hidden>Stop</button>
+            <button id="send" type="button">Send</button>
             <label class="keep-working-control" title="Continue until the response finishes or you press Stop. Turn off for a 30-minute limit.">
               <input id="keepWorking" type="checkbox" aria-describedby="requestHelpText" checked /> Keep working
             </label>
-            <button id="stopResponse" class="secondary" type="button" hidden>Stop</button>
-            <button id="retrySave" type="button" class="secondary" hidden>Retry saving</button>
-            <button id="send" type="button">Send</button>
-            <button id="expandComposer" class="secondary" type="button" aria-expanded="false" aria-controls="prompt">Expand</button>
             <details id="requestHelp" class="request-help">
               <summary aria-label="Message options and keyboard help">?</summary>
               <div id="requestHelpText" class="request-help-panel">Keep working: no time limit. Stop anytime. Off: 30-minute limit.<br>Enter to send · Shift+Enter for a new line.</div>
             </details>
+            <button id="retrySave" type="button" class="secondary" hidden>Retry saving</button>
           </div>
         </div>
       </section>

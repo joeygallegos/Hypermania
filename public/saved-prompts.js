@@ -69,7 +69,11 @@
       button.textContent = item.versions.at(-1).title;
       if (item.id === selectedId) button.setAttribute("aria-current", "true");
       button.addEventListener("click", () => {
-        if (canDiscard()) { edit(item); report(""); }
+        if (!canDiscard()) return;
+        edit(item);
+        report("");
+        // Loading a prompt rebuilds the list, so move focus from the removed button to the editor.
+        get("savedPromptTitle").focus();
       });
       row.append(button);
       get("savedPromptList").append(row);

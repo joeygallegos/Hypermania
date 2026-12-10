@@ -191,6 +191,12 @@ async function saveOllamaConfig() {
       body: JSON.stringify({ revision: inferenceConfig.revision, mutationId: window.hypermaniaStorage.makeId(), value }),
     });
     const data = await response.json();
+    if (response.status === 400) {
+      // The server rejected this draft before saving. The fields can be fixed in place.
+      el("ollamaBaseHint").textContent = "Your connection edits are still here.";
+      setNotice(data.error || "Check the connection values and save again.", true);
+      return;
+    }
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
     const unchanged = el("inferenceBackend").value === value.backend && el("ollamaBase").value.trim() === value.ollamaBase
       && el("llamaCppBase").value.trim() === value.llamaCppBase;

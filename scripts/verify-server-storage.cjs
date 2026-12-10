@@ -134,7 +134,59 @@ async function holdSaveAcknowledgment(tab) {
     const errors = [];
     const trackErrors = (tab) => tab.on("pageerror", (error) => errors.push(error.message));
     [page, mobile].forEach(trackErrors);
+    const waitForInitialChat = (tab) => tab.waitForFunction(() => !document.querySelector("#prompt").disabled
+      && document.querySelector("#model").value === "synthetic-model");
+
+    await mobile.goto(base);
+    await waitForInitialChat(mobile);
+    await mobile.locator("#prompt").fill("Check composer tab order");
+    await mobile.waitForFunction(() => !document.querySelector("#send").disabled);
+    await mobile.locator("#prompt").focus();
+    // Tab across the first visual row, then the options on the second row.
+    for (const selector of ["#attachmentToggle", "#expandComposer", "#send", "#keepWorking", "#requestHelp summary"]) {
+      await mobile.keyboard.press("Tab");
+      assert.equal(await mobile.locator(selector).evaluate((node) => node === document.activeElement), true, selector);
+    }
+    await mobile.locator("#prompt").fill("");
+    console.log("PASS: portrait composer Tab order follows the visual rows");
+
+    const landscape = await second.newPage();
+    trackErrors(landscape);
+    await landscape.setViewportSize({ width: 568, height: 320 });
+    await landscape.goto(base);
+    await waitForInitialChat(landscape);
+    const landscapeDraft = "Check landscape composer";
+    await landscape.locator("#prompt").fill(landscapeDraft);
+    await landscape.waitForFunction(() => !document.querySelector("#send").disabled);
+    const assertVisibleInLandscape = async (selector) => {
+      // Check the actual hit target before Playwright can scroll it into view for a click.
+      const visible = await landscape.locator(selector).evaluate((node) => {
+        const rect = node.getBoundingClientRect();
+        const viewport = window.visualViewport;
+        return rect.top >= 0 && rect.bottom <= viewport.height && rect.left >= 0 && rect.right <= viewport.width
+          && node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      });
+      assert.equal(visible, true, `${selector} must be in view at 568 × 320`);
+    };
+    await assertVisibleInLandscape("#send");
+    await landscape.locator("#attachmentToggle").click();
+    assert.equal(await landscape.locator("#attachmentTray").isVisible(), true);
+    await assertVisibleInLandscape("#send");
+    await landscape.locator("#expandComposer").click();
+    assert.equal(await landscape.locator("#expandComposer").getAttribute("aria-expanded"), "true");
+    await assertVisibleInLandscape("#send");
+    const finishLandscapeReply = holdReply(landscapeDraft, record({ content: "Wait for Stop." }));
+    await landscape.locator("#send").click();
+    await landscape.locator("#stopResponse").waitFor();
+    await assertVisibleInLandscape("#stopResponse");
+    await landscape.locator("#stopResponse").click();
+    finishLandscapeReply();
+    await landscape.waitForFunction((draft) => document.querySelector("#prompt").value === draft, landscapeDraft);
+    await landscape.close();
+    console.log("PASS: Send and Stop stay in view at 568 × 320 with attachments and the expanded composer");
+
     await page.goto(base);
+    await waitForInitialChat(page);
     await page.locator("#prompt").fill("Synthetic question");
     await page.locator("#send").click();
     await page.waitForFunction(() => document.querySelectorAll(".conversation-open").length === 1);
@@ -193,6 +245,15 @@ async function holdSaveAcknowledgment(tab) {
     const settings = await first.newPage();
     trackErrors(settings);
     await settings.goto(`${base}/settings.html`);
+    await settings.waitForFunction(() => document.querySelector("#ollamaBase").value.startsWith("http"));
+    const validEndpoint = await settings.locator("#ollamaBase").inputValue();
+    await settings.locator("#ollamaBase").fill("invalid hostname");
+    await settings.locator("#saveOllamaBase").click();
+    await settings.getByText("Inference endpoints must be complete HTTP(S) URLs.", { exact: true }).waitFor();
+    assert.equal(await settings.locator("#ollamaBase").inputValue(), "invalid hostname");
+    assert.equal(await settings.locator("#ollamaBaseHint").textContent(), "Your connection edits are still here.");
+    await settings.locator("#ollamaBase").fill(validEndpoint);
+    console.log("PASS: rejected endpoint keeps its draft and gives validation feedback without a reload prompt");
     const changeBackend = async (backend) => {
       await settings.locator("#inferenceBackend").selectOption(backend);
       const acknowledgment = settings.waitForResponse((response) => response.url().endsWith("/api/inference/config")
@@ -449,8 +510,12 @@ async function holdSaveAcknowledgment(tab) {
     await page.locator("#savedPromptForm button[type=submit]").click();
     await page.waitForFunction(() => document.querySelector("#savedPromptsStatus").textContent === "Prompt saved.");
     await mobile.goto(`${base}/prompts.html`);
-    await mobile.locator("#savedPromptList button").click();
+    await mobile.locator("#savedPromptList button").press("Enter");
     assert.equal(await mobile.locator("#savedPromptContent").inputValue(), "Original prompt text");
+    assert.equal(await mobile.locator("#savedPromptTitle").evaluate((node) => node === document.activeElement), true);
+    await mobile.keyboard.press("Tab");
+    assert.equal(await mobile.locator("#savedPromptContent").evaluate((node) => node === document.activeElement), true);
+    console.log("PASS: keyboard selection focuses the saved prompt name and Tab reaches its text");
     await page.locator("#savedPromptContent").fill("Newer version");
     await page.locator("#savedPromptForm button[type=submit]").click();
     await page.waitForFunction(() => document.querySelectorAll("#savedPromptVersions details").length === 2);
