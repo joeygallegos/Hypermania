@@ -2695,7 +2695,11 @@ async function runChat(recovered) {
     const backendLabel = state.activeInference?.backend === "llama.cpp" ? "llama.cpp" : "Ollama";
     const headline = httpStatus ? `${backendLabel} returned a ${httpStatus} error.`
       : error.ollamaError ? "Ollama reported a generation error." : "The response could not be completed.";
-    showError(headline, hint, {
+    const contextOverflow = backendLabel === "Ollama"
+      && window.hypermaniaOllamaErrors.isOllamaContextOverflow(httpStatus, error.ollamaError);
+    showError(headline, contextOverflow
+      ? "This request exceeds the model's active context. Choose a larger Context length in Settings if your model and system support it, or start a new chat with less context. Your message and attachments are ready to send again."
+      : hint, {
       referenceId,
       retry: true,
       needsModelRefresh: error.needsModelRefresh,

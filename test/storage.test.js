@@ -82,9 +82,10 @@ test("attachment chunks publish with context, stay immutable, and disappear on c
 
 test("shared settings keep blank instructions, reject stale writers, and roll back database failures", (t) => {
   const f = fixture(t);
-  const payload = { revision: 0, value: { systemInstruction: "", keepWorking: "false" }, mutationId: randomUUID() };
+  const payload = { revision: 0, value: { systemInstruction: "", keepWorking: "false", contextSize: "65536" }, mutationId: randomUUID() };
   f.store.saveSettings("preferences", payload);
   assert.equal(f.reopen().settings("preferences").value.systemInstruction, "");
+  assert.equal(f.store.settings("preferences").value.contextSize, "65536");
   assert.throws(() => f.store.saveSettings("preferences", { ...payload, mutationId: randomUUID() }), /another browser/);
   const db = new DatabaseSync(f.filename);
   db.exec("CREATE TRIGGER fail_save BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;");

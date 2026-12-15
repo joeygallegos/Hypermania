@@ -328,6 +328,16 @@ test("settings edits apply between sends without changing active controls", () =
   assert.equal(h.el("keepWorking").checked, true);
 });
 
+test("the fixed 64k Ollama setting is sent as num_ctx", () => {
+  const h = harness();
+  h.preferences.getSystemInstruction = () => "";
+  h.context.toOllamaMessages = (messages) => messages;
+  h.el("contextSize").value = "65536";
+  vm.runInContext(part(source, "function getContextLength()", "function setStatus("), h.context);
+  const body = h.context.buildRequestBody("model", [{ role: "user", content: "Long prompt" }], undefined, true, { mode: "none" });
+  assert.equal(body.options.num_ctx, 65536);
+});
+
 test("system instruction shows dirty feedback and protects unsaved edits", () => {
   const h = harness();
   h.preferences.getSystemInstruction = () => "Saved instruction";

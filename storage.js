@@ -38,7 +38,7 @@ function validPreferences(values) {
       key === "model" || key === "llamaCppModel" ? value.length <= 255
         : key === "systemInstruction" ? value.length <= 4000
           : key === "thinkMode" ? ["auto", "off", "on", "low", "medium", "high"].includes(value)
-            : key === "contextSize" ? ["4096", "8192", "16384", "32768"].includes(value)
+            : key === "contextSize" ? ["4096", "8192", "16384", "32768", "65536"].includes(value)
               : ["true", "false"].includes(value)));
 }
 

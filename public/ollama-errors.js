@@ -10,5 +10,10 @@
     const suffix = "\n[Details truncated]";
     return text.length <= 2000 ? text : text.slice(0, 2000 - suffix.length) + suffix;
   }
-  return { normalizeOllamaError };
+  function isOllamaContextOverflow(status, message) {
+    // Match Ollama's diagnostic without treating arbitrary upstream text as recovery guidance.
+    return status === 400 && /^request \(\d+ tokens\) exceeds the available context size \(\d+ tokens\)(?:, try increasing it)?$/i
+      .test(normalizeOllamaError(message));
+  }
+  return { normalizeOllamaError, isOllamaContextOverflow };
 }));

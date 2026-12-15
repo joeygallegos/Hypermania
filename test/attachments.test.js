@@ -167,7 +167,7 @@ test("an image read finishing after Send cannot mutate the pending attachment sn
 });
 
 test("mocked send collapses immediately, retains failed files, and clears successful pending files", { timeout: 2000 }, async () => {
-  const { context, nodes, state } = harness();
+  const { context, nodes, state, errors } = harness();
   Object.assign(state, { history: [], modelInfo: new Map(), threadId: "test" });
   const pending = { id: "doc", pages: [{ number: 1, text: "mock", image: "mock" }] };
   const noOp = () => {};
@@ -203,7 +203,10 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   context.streamChat = async () => {
     assert.equal(nodes.get("attachmentTray").hidden, true);
     assert.equal(state.requestInProgress, true);
-    throw new Error("mock network failure");
+    throw Object.assign(new Error("The model request failed."), {
+      upstreamStatus: 400,
+      ollamaError: "request (41544 tokens) exceeds the available context size (32768 tokens), try increasing it",
+    });
   };
   await context.sendChat();
   state.pendingTurnReleases.delete("old-turn");
@@ -217,6 +220,9 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   assert.equal(nodes.get("prompt").value, "  preserve this draft  ");
   assert.equal(state.requestInProgress, false);
   assert.equal(nodes.get("attachmentToggle").textContent, "Show 1 PDF attached");
+  assert.equal(errors[0][0], "Ollama returned a 400 error.");
+  assert.match(errors[0][1], /larger Context length in Settings/);
+  assert.equal(errors[0][2].retry, true);
   const normalFetch = context.fetch;
   context.fetch = async (_url, options) => options.method === "DELETE" ? { ok: true }
     : { ok: false, status: 409, text: async () => "settings changed" };

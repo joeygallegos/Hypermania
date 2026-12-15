@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { normalizeOllamaError } = require("../public/ollama-errors");
+const { normalizeOllamaError, isOllamaContextOverflow } = require("../public/ollama-errors");
 const { readOllamaError } = require("../ollama-error-response");
 
 function response(text) {
@@ -23,6 +23,15 @@ test("HTTP errors capture only a top-level string error field and fall back for 
   const bounded = await readOllamaError(response(JSON.stringify({ error: "A".repeat(4000) })));
   assert.equal(bounded.length, 2000);
   assert.equal(await readOllamaError(response(JSON.stringify({ error: "A".repeat(70 * 1024) }))), "");
+});
+
+test("context recovery guidance is limited to Ollama's context-overflow response", () => {
+  const overflow = "request (41544 tokens) exceeds the available context size (32768 tokens)";
+  assert.equal(isOllamaContextOverflow(400, `${overflow}, try increasing it`), true);
+  assert.equal(isOllamaContextOverflow(400, overflow), true);
+  assert.equal(isOllamaContextOverflow(500, overflow), false);
+  assert.equal(isOllamaContextOverflow(400, "model not found"), false);
+  assert.equal(isOllamaContextOverflow(400, `unrelated error: ${overflow}`), false);
 });
 
 test("a stalled or broken error response cannot prevent failure reporting", async () => {
