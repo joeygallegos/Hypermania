@@ -328,6 +328,44 @@ test("settings edits apply between sends without changing active controls", () =
   assert.equal(h.el("keepWorking").checked, true);
 });
 
+test("shared chat updates discover phone requests and preserve an unsent desktop draft", async () => {
+  const h = harness();
+  const desktopChat = { id: "desktop", revision: 1, updatedAt: "2026-12-14" };
+  const phoneChat = { id: "phone", revision: 1, updatedAt: "2026-12-15", progress: "waiting" };
+  h.state.activeConversation = desktopChat;
+  h.state.conversations = [desktopChat];
+  let shared = [phoneChat, desktopChat];
+  const opened = [];
+  h.context.isValidConversationSummary = () => true;
+  h.context.renderConversationList = () => {};
+  h.context.selectConversation = async (id) => {
+    opened.push(id);
+    h.state.activeConversation = shared.find((chat) => chat.id === id);
+  };
+  h.context.window.hypermaniaStorage = { request: async (route) => {
+    assert.equal(route, "conversations?progress=1");
+    return shared;
+  } };
+  vm.runInContext(part(source, "async function refreshSharedChats()", "function getContextLength()"), h.context);
+
+  await h.context.refreshSharedChats();
+  assert.equal(h.state.conversations[0].id, phoneChat.id);
+  assert.equal(h.state.activeConversation.id, desktopChat.id);
+  assert.deepEqual(opened, []);
+
+  h.state.activeConversation = phoneChat;
+  h.el("prompt").value = "Keep my draft";
+  shared = [{ ...phoneChat, revision: 2, progress: undefined }, desktopChat];
+  await h.context.refreshSharedChats();
+  assert.equal(h.el("prompt").value, "Keep my draft");
+  assert.deepEqual(opened, []);
+
+  h.el("prompt").value = "";
+  await h.context.refreshSharedChats();
+  assert.deepEqual(opened, [phoneChat.id]);
+  assert.equal(h.state.activeConversation.revision, 2);
+});
+
 test("the fixed 64k Ollama setting is sent as num_ctx", () => {
   const h = harness();
   h.preferences.getSystemInstruction = () => "";

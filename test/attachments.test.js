@@ -60,6 +60,7 @@ function harness() {
   const context = vm.createContext({
     window: { hypermaniaPreferences: { getSystemInstruction: () => "" }, hypermaniaOllamaErrors: require("../public/ollama-errors") },
     state, document, el: (id) => nodes.get(id), MAX_CONVERSATION_DOCUMENTS: 16,
+    conversationTitle: require("../public/chat-history").conversationTitle,
     makeConversationId: () => "test-id", isPdf: (file) => file.type === "application/pdf",
     fileToDataUrl: async () => "data:image/png;base64,aGVsbG8=",
     updateSendState() {}, renderModelMeta() {}, setStatus() {}, debugLog() {},
@@ -173,6 +174,7 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   const noOp = () => {};
   const reservationBodies = [];
   const cleanupUrls = [];
+  const promptSaves = [];
   Object.assign(context, {
     AbortSignal, traceHeaders: () => ({}),
     setTimeout(callback) { callback(); return 0; },
@@ -190,8 +192,13 @@ test("mocked send collapses immediately, retains failed files, and clears succes
     renderPdf: async () => { assert.equal(state.activeInference.id, "mock-turn"); return pending; }, getContextLength: () => 8192,
     beginGenerationMonitor: noOp, renderGenerationStatus: noOp, stopGenerationMonitor: noOp,
     endGenerationMonitor: () => context.setBusy(false), renderMarkdown: noOp,
+    persistCurrentConversation: async () => {
+      promptSaves.push(JSON.parse(JSON.stringify(state.history)));
+      state.activeConversation = context.conversationSaveSummary("synthetic-model");
+    },
     persistCurrentConversationSafely: async () => {}, extractErrorDetails: (error) => error,
   });
+  vm.runInContext(source.slice(source.indexOf("function conversationSaveSummary("), source.indexOf("async function persistCurrentConversation()")), context);
   vm.runInContext(source.slice(source.indexOf("async function releaseInferenceTurn("), source.indexOf("function attachFileHandling()")), context);
   // A previous DELETE remains stalled while healthy turn creation proceeds.
   // Awaiting this cleanup on the send path would prevent the test progressing.
@@ -203,6 +210,9 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   context.streamChat = async () => {
     assert.equal(nodes.get("attachmentTray").hidden, true);
     assert.equal(state.requestInProgress, true);
+    assert.equal(promptSaves[0][0].content, "preserve this draft");
+    assert.equal(promptSaves[0][0].documentIds, undefined, "text is saved before PDF preparation");
+    assert.deepEqual(promptSaves[1][0].documentIds, ["doc"]);
     throw Object.assign(new Error("The model request failed."), {
       upstreamStatus: 400,
       ollamaError: "request (41544 tokens) exceeds the available context size (32768 tokens), try increasing it",
@@ -215,8 +225,8 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   assert.equal(reservationBodies[0], reservationBodies[1], "reservation retries reuse their original ID and configuration revision");
   assert.equal(cleanupUrls[0], `/api/inference/turns/${JSON.parse(reservationBodies[0]).id}`);
   assert.equal(state.pdfs.length, 1);
-  assert.equal(state.history.length, 0);
-  assert.equal(state.documents.length, 0);
+  assert.equal(state.history.length, 1);
+  assert.equal(state.documents.length, 1);
   assert.equal(nodes.get("prompt").value, "  preserve this draft  ");
   assert.equal(state.requestInProgress, false);
   assert.equal(nodes.get("attachmentToggle").textContent, "Show 1 PDF attached");
@@ -235,8 +245,7 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   assert.equal(nodes.get("prompt").value, "  preserve this draft  ");
   context.fetch = normalFetch;
   state.modelReady = true;
-  // A confirmed Stop uses the same exact draft/file rollback without treating
-  // an intentional cancellation as an error or persisting a partial answer.
+  // Stop keeps the submitted message and restores the editable draft.
   let stopErrors = 0;
   let saves = 0;
   context.showError = () => stopErrors++;
@@ -250,8 +259,9 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   assert.equal(stopErrors, 0);
   assert.equal(saves, 0);
   assert.equal(state.pdfs.length, 1);
-  assert.equal(state.history.length, 0);
-  assert.equal(state.documents.length, 0);
+  assert.equal(state.history.length, 1);
+  assert.equal(state.documents.length, 1);
+  assert.equal(promptSaves.length, 2, "retry does not write or duplicate the same user message");
   assert.equal(nodes.get("prompt").value, "  preserve this draft  ");
   assert.equal(nodes.get("prompt").disabled, false);
   assert.equal(nodes.get("responseNotice").hidden, false);
@@ -313,6 +323,7 @@ test("mocked send collapses immediately, retains failed files, and clears succes
   assert.equal(state.history[1].backend, "ollama", "response provenance follows the active snapshot, not later settings");
   assert.equal(nodes.get("attachmentTray").hidden, true);
   assert.equal(nodes.get("attachmentToggle").textContent, "+ Attach");
+
 });
 
 

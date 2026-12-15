@@ -34,6 +34,9 @@ async function holdSaveAcknowledgment(tab) {
   await tab.route(saveRoute, async (route) => {
     if (route.request().method() !== "PUT") return route.continue();
     const payload = route.request().postDataJSON();
+    // Exercise answer save recovery. The submitted user message now has an
+    // earlier independent commit before generation.
+    if (payload.history.at(-1)?.role !== "assistant") return route.continue();
     const response = await route.fetch();
     if (!committed) {
       committed = true;
@@ -130,6 +133,7 @@ async function holdSaveAcknowledgment(tab) {
     const second = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await first.newPage();
     const mobile = await second.newPage();
+    page.on("dialog", (dialog) => dialog.accept());
     mobile.on("dialog", (dialog) => dialog.accept());
     const errors = [];
     const trackErrors = (tab) => tab.on("pageerror", (error) => errors.push(error.message));
@@ -151,6 +155,7 @@ async function holdSaveAcknowledgment(tab) {
     console.log("PASS: portrait composer Tab order follows the visual rows");
 
     const landscape = await second.newPage();
+    landscape.on("dialog", (dialog) => dialog.accept());
     trackErrors(landscape);
     await landscape.setViewportSize({ width: 568, height: 320 });
     await landscape.goto(base);
@@ -182,14 +187,30 @@ async function holdSaveAcknowledgment(tab) {
     await landscape.locator("#stopResponse").click();
     finishLandscapeReply();
     await landscape.waitForFunction((draft) => document.querySelector("#prompt").value === draft, landscapeDraft);
+    await landscape.locator(".mobile-history-link").click();
+    await landscape.locator("#historyDialog .conversation-delete").click();
+    await landscape.locator("#historyDialog .conversation-delete").waitFor({ state: "hidden" });
     await landscape.close();
     console.log("PASS: Send and Stop stay in view at 568 × 320 with attachments and the expanded composer");
 
     await page.goto(base);
     await waitForInitialChat(page);
+    const storageRoute = "**/api/storage/conversations/*";
+    await page.route(storageRoute, (route) => route.request().method() === "PUT"
+      ? route.fulfill({ status: 503, json: { error: "Temporary storage outage" } }) : route.continue());
     await page.locator("#prompt").fill("Synthetic question");
     await page.locator("#send").click();
-    await page.waitForFunction(() => document.querySelectorAll(".conversation-open").length === 1);
+    await page.getByText("The message could not be saved.", { exact: true }).waitFor();
+    assert.equal(modelRequests.get("Synthetic question"), undefined);
+    assert.equal(await page.locator("#prompt").inputValue(), "Synthetic question");
+    await page.unroute(storageRoute);
+    await page.locator("#retrySave").click();
+    await page.waitForFunction(() => !document.querySelector("#send").disabled);
+    assert.equal(modelRequests.get("Synthetic question"), undefined);
+    await page.locator("#send").click();
+    await page.waitForFunction(() => !document.querySelector("#prompt").disabled
+      && document.querySelectorAll(".conversation-open").length === 1);
+    assert.equal(await page.getByText("Synthetic question", { exact: true }).count(), 1);
     await mobile.goto(base);
     await mobile.waitForFunction(() => document.querySelector("#messages").textContent.includes("Synthetic saved answer."));
     console.log("PASS: real chat save and second-browser/mobile reload");
@@ -210,12 +231,18 @@ async function holdSaveAcknowledgment(tab) {
     assert.match(await detail.locator("pre").textContent(), /SYNTHETIC_PRIVATE_ERROR <img/);
     assert.equal(await detail.locator("img").count(), 0);
     assert.equal(await page.locator("#prompt").inputValue(), "Trigger synthetic failure");
+    await page.getByRole("button", { name: "Retry request" }).click();
+    await page.waitForFunction(() => document.querySelector("#errorMessage").textContent === "Ollama returned a 500 error.");
+    assert.equal(await page.getByText("Trigger synthetic failure", { exact: true }).count(), 1);
     assert.doesNotMatch(fs.readFileSync(path.join(directory, "test.log"), "utf8"), /SYNTHETIC_PRIVATE_ERROR/);
     await page.locator("#prompt").fill("");
     await page.locator("#newChat").click();
     assert.equal(await detail.evaluate((node) => node.hidden), true);
     assert.equal(await detail.locator("pre").textContent(), "");
     console.log("PASS: specific Ollama failure headline, collapsed literal details, retained draft, clear/reset, and no private error in logs");
+    await mobile.reload();
+    await waitForInitialChat(mobile);
+    assert.equal(await mobile.getByText("Trigger synthetic failure", { exact: true }).count(), 1);
     await mobile.locator("#prompt").fill("Trigger synthetic failure");
     await mobile.locator("#send").click();
     await mobile.waitForFunction(() => document.querySelector("#errorMessage").textContent === "Ollama returned a 500 error.");
@@ -296,22 +323,27 @@ async function holdSaveAcknowledgment(tab) {
       && response.request().method() === "PUT" && response.ok());
     await mobile.locator("#send").click();
     await newerSave;
+    await mobile.waitForFunction(() => !document.querySelector("#prompt").disabled);
     await page.locator("#prompt").fill("Send from the older chat revision");
     await page.locator("#send").click();
     await page.waitForFunction(() => document.querySelector("#errorMessage").textContent.includes("could not be saved"));
     assert.match(await page.locator("#messages").textContent(), /Send from the older chat revision/);
-    assert.match(await page.locator("#messages").textContent(), /Synthetic saved answer\.$/);
+    assert.match(await page.locator("#messages").textContent(), /Synthetic llama\.cpp answer\./);
     assert.equal(await page.locator("#retrySave").isVisible(), true);
     await mobile.reload();
     await mobile.waitForFunction(() => document.querySelector("#messages").textContent.includes("Save the newer chat revision"));
     assert.doesNotMatch(await mobile.locator("#messages").textContent(), /Send from the older chat revision/);
-    console.log("PASS: stale chat save preserves the local answer and cannot overwrite the newer revision");
+    console.log("PASS: a stale submission stays local and cannot overwrite the newer revision");
 
     const recoveredPrompt = "Keep streaming across a tab reload";
     const finishStreaming = holdReply(recoveredPrompt, record({ content: "Recovered partial." }), record({ content: " Final suffix." }));
     await mobile.locator("#prompt").fill(recoveredPrompt);
     await mobile.locator("#send").click();
     await mobile.getByText("Recovered partial.", { exact: true }).waitFor();
+    await page.reload();
+    await waitForInitialChat(page);
+    assert.equal(await page.getByText(recoveredPrompt, { exact: true }).count(), 1);
+    assert.equal(await page.getByText("Recovered partial.", { exact: true }).count(), 0);
     // The same browser event guards tab closure and reload. Check the guard
     // directly, then let the browser accept the reload and verify recovery.
     assert.ok(await mobile.evaluate(() => {
@@ -378,7 +410,9 @@ async function holdSaveAcknowledgment(tab) {
     // Start the next check with the same saved conversation and no pending image.
     await mobile.reload();
     await mobile.getByText("Recovered partial. Final suffix.", { exact: true }).waitFor();
-    console.log("PASS: Stop after reload restores the exact draft and its image without saving partial output");
+    assert.equal(await mobile.getByText(stopPrompt.trim()).count(), 1);
+    assert.equal(await mobile.getByText("Discard this provisional answer.", { exact: true }).count(), 0);
+    console.log("PASS: Stop preserves the submitted image message and restores its draft without saving partial output");
 
     const savingPrompt = "Reload after the database commits";
     const saving = await holdSaveAcknowledgment(mobile);
@@ -393,7 +427,7 @@ async function holdSaveAcknowledgment(tab) {
     const replay = await waitForFixture(saving.replay, "the save replay after reload");
     assert.deepEqual(replay.payload, committed.payload);
     assert.equal(replay.status, 200);
-    assert.equal(Object.keys(replay.payload.blobLengths).length, 1, "the mutation reuses the original stored image");
+    assert.equal(Object.keys(replay.payload.blobLengths).length, 2, "the mutation reuses both stored images, including the stopped message's image");
     await mobile.waitForFunction(() => !document.querySelector("#prompt").disabled);
     assert.equal(modelRequests.get(savingPrompt), 1);
     assert.equal(await mobile.getByText(savingPrompt).count(), 1);
@@ -558,7 +592,6 @@ async function holdSaveAcknowledgment(tab) {
       db.close();
       localStorage.setItem("hypermania.prompts.v1", JSON.stringify([{ id: "old-prompt", versions: [{ title: "Legacy prompt", content: "Legacy text", savedAt: "2025-01-01" }] }]));
     });
-    page.on("dialog", (dialog) => dialog.accept());
     await page.locator("#importBrowserData").click();
     await page.waitForFunction(() => document.querySelector("#browserImportStatus").textContent.includes("3 imported, 0 already imported, 0 need attention"));
     await page.locator("#importBrowserData").click();

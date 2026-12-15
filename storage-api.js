@@ -4,7 +4,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const { openStorage, StorageError } = require("./storage");
 const { environmentConfig } = require("./inference-config");
 
-function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite"), publicOrigin = process.env.HYPERMANIA_ORIGIN }) {
+function createStorageApi({ readBody, log, conversationProgress, filename = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite"), publicOrigin = process.env.HYPERMANIA_ORIGIN }) {
   if (!path.isAbsolute(filename)) throw new Error("HYPERMANIA_DATA_FILE must be an absolute file path.");
   const resolved = path.resolve(filename);
   function canonical(candidate) {
@@ -34,6 +34,11 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
     return saved.value === null ? { revision: 0, value: environmentConfig() } : saved;
   }
 
+  function isSameOrigin(req, ownOrigin = publicOrigin || `${req.socket.encrypted ? "https" : "http"}://${req.headers.host}`) {
+    const origin = req.headers.origin;
+    return (!origin || origin === ownOrigin) && req.headers["sec-fetch-site"] !== "cross-site";
+  }
+
   async function handleStorage(req, res) {
     const reply = (status, payload) => {
       const body = JSON.stringify(payload);
@@ -48,11 +53,10 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
       const inference = url.pathname === "/api/inference/config";
       const legacy = url.pathname === "/api/ollama/config";
       const connectionConfig = inference || legacy;
-      const origin = req.headers.origin;
       // TLS-terminating proxies must configure their public origin explicitly.
       // Untrusted forwarded headers never establish an allowed browser origin.
       const ownOrigin = publicOrigin || `${req.socket.encrypted ? "https" : "http"}://${req.headers.host}`;
-      if ((origin && origin !== ownOrigin) || req.headers["sec-fetch-site"] === "cross-site") {
+      if (!isSameOrigin(req, ownOrigin)) {
         throw new StorageError(403, "Storage is available only from this Hypermania address.");
       }
       if (!["GET", "POST", "PUT", "DELETE"].includes(req.method)) throw new StorageError(405, "Method not allowed.");
@@ -101,7 +105,11 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
         if (req.method === "GET") result = store.settings(parts[0]);
         else if (req.method === "PUT") result = store.saveSettings(parts[0], payload);
       } else if (parts[0] === "conversations" && parts.length <= 2) {
-        if (parts.length === 1 && req.method === "GET") result = store.list();
+        if (parts.length === 1 && req.method === "GET") {
+          result = store.list();
+          // Job handles and output stay off the shared list, under its existing same-origin policy.
+          if (url.searchParams.get("progress") === "1" && conversationProgress) result = conversationProgress(result);
+        }
         else if (parts.length === 2 && req.method === "GET") result = store.getConversation(parts[1]);
         else if (parts.length === 2 && req.method === "PUT") result = store.saveConversation(parts[1], payload);
         else if (parts.length === 2 && req.method === "DELETE") result = store.deleteConversation(parts[1], payload);
@@ -125,6 +133,7 @@ function createStorageApi({ readBody, log, filename = process.env.HYPERMANIA_DAT
     }
   }
   handleStorage.inferenceConfig = inferenceConfig;
+  handleStorage.isSameOrigin = isSameOrigin;
   handleStorage.close = () => store?.close();
   return handleStorage;
 }

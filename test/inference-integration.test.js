@@ -36,6 +36,13 @@ async function fixture(t, { vision = false, legacyCapabilities = false, showFail
     calls.push({ name, route: req.url, body, prompt });
     res.once("close", () => closed.add(prompt));
     if (prompt === "hold-headers") return;
+    if (prompt === "shared-progress") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      releases.set("reasoning", () => res.write(frame({ reasoning_content: "private thought" })));
+      releases.set("answer", () => res.write(frame({ content: "private answer" })));
+      releases.set("done", () => res.end(terminal));
+      return;
+    }
     if (prompt === "http-error") { res.writeHead(500); res.end('{"error":{"message":"PRIVATE_SENTINEL"}}'); return; }
     if (req.url === "/api/chat") {
       res.writeHead(200, { "Content-Type": "application/x-ndjson" });
@@ -110,6 +117,59 @@ async function fixture(t, { vision = false, legacyCapabilities = false, showFail
   }
   return { request, config, turn, start, wait, calls, closed, releases, aBase, bBase, logFile };
 }
+
+test("a second browser can discover a saved prompt and track its job without receiving job handles or output", async (t) => {
+  const f = await fixture(t);
+  const turn = await f.turn();
+  const id = randomUUID();
+  const storageHeaders = { "X-Hypermania-Storage": "1" };
+  const chatRoute = `/api/storage/conversations/${id}`;
+  const listRoute = "/api/storage/conversations?progress=1";
+  const date = new Date().toISOString();
+  const summary = { id, title: "Phone chat", model: "mock-model", createdAt: date, updatedAt: date, revision: 0 };
+  const prompt = { role: "user", content: "shared-progress" };
+  const payload = { summary, revision: 0, mutationId: randomUUID(), schemaVersion: 2, history: [prompt], documents: [], blobLengths: {} };
+  const saved = await f.request(chatRoute, "PUT", payload, storageHeaders);
+  assert.equal(saved.status, 200);
+  const savedChat = { id, revision: 1 };
+  const crossSite = await f.request("/api/chat/jobs", "POST", { savedChat, turnId: turn.id }, { Origin: "https://example.org" });
+  assert.equal(crossSite.status, 403);
+  assert.equal((await f.request(listRoute)).status, 403);
+
+  const job = await f.start(turn.id, prompt.content, { savedChat });
+  const fromDesktop = async () => (await (await f.request(listRoute, "GET", undefined, storageHeaders)).json())[0];
+  const waitForPhase = async (phase) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const chat = await fromDesktop();
+      if (chat.progress === phase) return chat;
+      await pause(10);
+    }
+    assert.fail(`Never observed ${phase}`);
+  };
+  assert.equal((await fromDesktop()).progress, "waiting");
+  const opened = await (await f.request(chatRoute, "GET", undefined, storageHeaders)).json();
+  assert.deepEqual(opened.history, [prompt]);
+  for (let attempt = 0; attempt < 100 && !f.releases.has("reasoning"); attempt++) await pause(10);
+  assert.ok(f.releases.has("reasoning"), "the phone job reached the model server");
+  f.releases.get("reasoning")();
+  await waitForPhase("thinking");
+  f.releases.get("answer")();
+  const running = await waitForPhase("generating");
+  assert.equal(running.id, id);
+  assert.equal(running.revision, 1);
+  assert.doesNotMatch(JSON.stringify(running), /private (?:answer|thought)/);
+  assert.ok(!JSON.stringify(running).includes(job.id));
+  assert.equal(f.calls[0].body.savedChat, undefined);
+  f.releases.get("done")();
+  await waitForPhase("complete");
+
+  const answer = { role: "assistant", content: "private answer" };
+  const completed = await f.request(chatRoute, "PUT", { ...payload, revision: 1, summary: { ...summary, revision: 1 },
+    mutationId: randomUUID(), history: [prompt, answer] }, storageHeaders);
+  assert.equal(completed.status, 200);
+  assert.equal((await fromDesktop()).progress, undefined);
+  assert.deepEqual((await (await f.request(chatRoute, "GET", undefined, storageHeaders)).json()).history, [prompt, answer]);
+});
 
 test("llama jobs translate streaming and survive lost acknowledgments and offset reconnection", async (t) => {
   const f = await fixture(t);

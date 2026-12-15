@@ -76,11 +76,10 @@ test("send progress and recovery controls preserve a retryable draft", () => {
   assert.match(app, /navigator\.clipboard\.writeText\(referenceId\)/);
   assert.match(app, /Reference ID: \$\{referenceId\}/);
   assert.match(app, /const draftText = recovered\?\.turn\.draftText \?\? el\("prompt"\)\.value;\s+const prompt = draftText\.trim\(\);/);
-  assert.match(app, /const renderedUserMessage = addMessage\([\s\S]*?el\("prompt"\)\.value = "";\s+setAttachmentTrayOpen\(false\);\s+setBusy\(true/);
+  assert.match(app, /const renderedUserMessage = !reuseSubmission && addMessage\([\s\S]*?el\("prompt"\)\.value = "";\s+setAttachmentTrayOpen\(false\);\s+setBusy\(true/);
   assert.match(app, /catch \(error\) \{[\s\S]*?el\("prompt"\)\.value = draftText;[\s\S]*?endGenerationMonitor\("Request failed\. Your message is ready to retry\."\)/);
   assert.match(app, /Keep raw File objects untouched until persistence succeeds/);
-  assert.match(app, /const historyStartIndex = state\.history\.length/);
-  assert.match(app, /state\.history\.splice\(historyStartIndex\)/);
+  assert.match(app, /state\.history\.push\(userMessage\);[\s\S]*?if \(!recovered\) await persistCurrentConversation\(\);[\s\S]*?await fetch\("\/api\/inference\/turns"/);
 });
 
 test("dynamic updates use focused alerts instead of announcing the whole transcript", () => {

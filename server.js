@@ -743,6 +743,8 @@ function observeOllamaTelemetry(job, text, flush = false)
       job.ollamaError = normalizeOllamaError(payload.error);
       throw Object.assign(new Error("Ollama reported a generation error."), { code: "OLLAMA_STREAM_ERROR" });
     }
+    if (payload?.message?.content) job.phase = "generating";
+    else if (payload?.message?.thinking && job.phase !== "generating") job.phase = "thinking";
     if (payload?.done !== true) continue;
 
     // Model output, prompts, images, filenames, and context are deliberately
@@ -903,7 +905,9 @@ async function handleChatJobs(req, res)
 
     if ((payload.keepWorking !== undefined && typeof payload.keepWorking !== "boolean")
       || (payload.turnId !== undefined && (typeof payload.turnId !== "string" || !TRACE_ID_PATTERN.test(payload.turnId)))
-      || (payload.jobId !== undefined && (typeof payload.jobId !== "string" || !TRACE_ID_PATTERN.test(payload.jobId))))
+      || (payload.jobId !== undefined && (typeof payload.jobId !== "string" || !TRACE_ID_PATTERN.test(payload.jobId)))
+      || (payload.savedChat !== undefined && (typeof payload.savedChat?.id !== "string"
+        || !/^[\w-]{1,128}$/.test(payload.savedChat.id) || !Number.isSafeInteger(payload.savedChat.revision) || payload.savedChat.revision < 1)))
     {
       sendError(res, 400, "Invalid chat job options.", trace.requestId);
       return;
@@ -911,15 +915,23 @@ async function handleChatJobs(req, res)
 
     const keepWorking = payload.keepWorking === true;
     const turnId = payload.turnId;
+    const savedChat = payload.savedChat && { id: payload.savedChat.id, revision: payload.savedChat.revision };
+    if (savedChat && (!handleStorage.isSameOrigin(req) || req.headers["content-type"]?.split(";")[0] !== "application/json"))
+    {
+      sendError(res, 403, "Shared progress requires a same-origin JSON request.", trace.requestId);
+      return;
+    }
     const id = payload.jobId?.toLowerCase() || randomUUID();
     delete payload.keepWorking;
     delete payload.jobId;
     delete payload.turnId;
+    delete payload.savedChat;
     payload.stream = true;
     const modelBody = Buffer.from(JSON.stringify(payload));
     // Store a fixed-size identity, not another copy of a potentially large PDF
     // prompt. A retry may recover an acknowledged-or-lost creation safely.
-    const fingerprint = createHash("sha256").update(modelBody).update(String(keepWorking)).update(turnId || "").digest("hex");
+    const fingerprint = createHash("sha256").update(modelBody).update(String(keepWorking)).update(turnId || "")
+      .update(savedChat ? `${savedChat.id}:${savedChat.revision}` : "").digest("hex");
     const existing = chatJobs.get(id);
     if (existing)
     {
@@ -946,6 +958,8 @@ async function handleChatJobs(req, res)
       keepWorking,
       fingerprint,
       turnId,
+      savedChat,
+      phase: "waiting",
       // Legacy clients have no turn token. Pin their endpoint at job creation;
       // modern clients share the server-owned snapshot across all turn stages.
       inference: turnId ? inferenceTurns.get(turnId) : null,
@@ -1036,7 +1050,23 @@ const DATA_FILE = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data
 // Check the actual service account before listening, rather than presenting a
 // working chat UI whose saves/logging fail because only an SSH user has access.
 require("./startup-permissions").checkStartupPermissions({ codeDirectory: __dirname, dataFile: DATA_FILE, logFile: LOG_FILE });
-const handleStorage = require("./storage-api").createStorageApi({ readBody, log: appendLogSafely, filename: DATA_FILE });
+const handleStorage = require("./storage-api").createStorageApi({
+  readBody, log: appendLogSafely, filename: DATA_FILE,
+  conversationProgress: (conversations) => {
+    pruneChatJobs();
+    const progress = new Map();
+    for (const job of chatJobs.values()) {
+      if (!job.savedChat) continue;
+      // Match the saved prompt revision. Once the answer or a newer prompt is
+      // saved, an older retained job can no longer label that conversation.
+      progress.set(`${job.savedChat.id}:${job.savedChat.revision}`, job.status === "running" ? job.phase : job.status);
+    }
+    return conversations.map((chat) => {
+      const phase = progress.get(`${chat.id}:${chat.revision}`);
+      return phase ? { ...chat, progress: phase } : chat;
+    });
+  },
+});
 const inferenceTurns = require("./inference-turns").createInferenceTurns({
   configuration: getInferenceConfiguration,
   isActive: (id) => [...chatJobs.values()].some((job) => job.turnId === id && job.status === "running"),

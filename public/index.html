@@ -52,7 +52,7 @@
         </div>
         <button id="reloadHistory" type="button" class="secondary">Reload chats</button>
         <button id="exportChatDebug" type="button" class="secondary" disabled>Download chat debug</button>
-        <p id="emptyHistory" class="history-empty">Your completed chats will appear here.</p>
+        <p id="emptyHistory" class="history-empty">Your sent messages will appear here.</p>
         <ol id="conversationList" class="conversation-list" aria-label="Saved chats"></ol>
       </aside>
 
@@ -91,6 +91,7 @@
           <option value="65536">64k</option>
         </select>
         <div id="status" class="visually-hidden" aria-live="polite"></div>
+        <p id="sharedChatProgress" class="response-notice" role="status" hidden></p>
         <div id="modelReadiness" class="model-readiness" role="status">
           <span id="modelReadinessText">Loading models…</span>
           <button id="retryModels" class="secondary" type="button" hidden>Refresh models</button>

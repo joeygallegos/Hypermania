@@ -43,6 +43,7 @@ const state = {
   responseNoticeIsProgress: false,
   settingsPending: false,
   pendingConversationSummary: null,
+  failedSubmission: null,
   resumedConversationSave: false,
 };
 
@@ -118,6 +119,19 @@ function formatConversationDate(value) {
 }
 
 function renderConversationList() {
+  const phaseLabels = {
+    waiting: "Waiting for model output…",
+    thinking: "Model is reasoning…",
+    generating: "Generating an answer…",
+    complete: "Waiting for the sending device to save the answer…",
+    failed: "Model request failed on the sending device.",
+    canceled: "Response stopped on the sending device.",
+  };
+  const activeProgress = state.conversations.find(({ id }) => id === state.activeConversation?.id)?.progress;
+  const notice = el("sharedChatProgress");
+  const label = state.requestInProgress ? "" : (phaseLabels[activeProgress] || "");
+  if (notice.textContent !== label) notice.textContent = label;
+  notice.hidden = !label;
   const list = el("conversationList");
   list.replaceChildren();
   el("emptyHistory").hidden = state.conversations.length > 0;
@@ -138,7 +152,7 @@ function renderConversationList() {
     title.textContent = conversation.title;
     const date = document.createElement("span");
     date.className = "conversation-date";
-    date.textContent = formatConversationDate(conversation.updatedAt);
+    date.textContent = phaseLabels[conversation.progress] || formatConversationDate(conversation.updatedAt);
     openButton.append(title, date);
     openButton.addEventListener("click", () => selectConversation(conversation.id));
 
@@ -171,7 +185,7 @@ function updateActiveChatHeading() {
 }
 
 function markActiveChatUnsaved() {
-  const title = state.activeConversation?.title || conversationTitle(state.history);
+  const title = state.pendingConversationSummary?.title || state.activeConversation?.title || conversationTitle(state.history);
   el("activeChatTitle").textContent = `${title} — not saved`;
 }
 
@@ -217,12 +231,13 @@ function confirmDraftDiscard(action) {
 
 function startNewConversation({ focus = true, confirmDraft = true } = {}) {
   if (state.pendingConversationSummary) {
-    showError("This chat has an unsaved response.", "Retry saving or copy the response before reloading.");
+    showError("This chat has unsaved messages.", "Retry saving or copy your text before reloading.");
     return;
   }
   if (state.requestInProgress || state.storageLoading) return;
   if (confirmDraft && !confirmDraftDiscard("start a new chat")) return;
   state.history = [];
+  state.failedSubmission = null;
   el("exportChatDebug").disabled = true;
   state.lastChatRequest = null;
   state.followOutput = true;
@@ -332,10 +347,13 @@ async function selectConversation(id, { focus = true, confirmDraft = true, reloa
     }
 
     state.activeConversation = record.summary;
-    state.conversations = state.conversations.map((item) => item.id === id ? record.summary : item);
+    // A concurrent save can advance the revision while attachments are loading.
+    state.conversations = state.conversations.map((item) => item.id === id && item.revision !== record.summary.revision
+      ? record.summary : item);
     state.threadId = isTraceId(record.summary.threadId)
       ? record.summary.threadId : makeConversationId();
     state.history = record.history;
+    state.failedSubmission = null;
     state.lastChatRequest = null;
     state.documents = documents;
     resetDraft();
@@ -426,7 +444,7 @@ async function persistCurrentConversationSafely() {
     el("retrySave").hidden = false;
     debugLog("conversation_save_error", { message: error.message || String(error) });
     showError(
-      "This response finished, but the chat could not be saved.",
+      state.history.at(-1)?.role === "user" ? "The message could not be saved." : "This response finished, but the chat could not be saved.",
       error.message || "It is still visible in this tab. Server storage may be full or unavailable."
     );
   }
@@ -499,7 +517,7 @@ async function loadConversationHistory(openLatest = true) {
   state.storageLoading = true;
   setBusy(true, "Loading saved chats…");
   try {
-    const conversations = await window.hypermaniaStorage.request("conversations");
+    const conversations = await window.hypermaniaStorage.request("conversations?progress=1");
     state.historyAvailable = true;
     state.storageLoading = false;
     state.conversations = conversations
@@ -523,6 +541,33 @@ async function loadConversationHistory(openLatest = true) {
   } finally {
     state.storageLoading = false;
     setBusy(false);
+  }
+}
+
+async function refreshSharedChats() {
+  if (document.hidden || state.sharedChatRefresh || state.requestInProgress || state.storageLoading || state.pendingConversationSummary) return;
+  state.sharedChatRefresh = true;
+  const previous = state.conversations;
+  try {
+    const response = await window.hypermaniaStorage.request("conversations?progress=1");
+    // A local send, save, or navigation can finish while the list is in flight.
+    if (state.requestInProgress || state.storageLoading || state.pendingConversationSummary || state.conversations !== previous) return;
+    const conversations = response.filter(isValidConversationSummary).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (conversations.length !== previous.length || conversations.some((chat, index) =>
+      chat.id !== previous[index].id || chat.revision !== previous[index].revision || chat.progress !== previous[index].progress)) {
+      state.conversations = conversations;
+      renderConversationList();
+    }
+    const active = conversations.find(({ id }) => id === state.activeConversation?.id);
+    // Keep the selected chat and any local draft. Only refresh a clean view of
+    // the same chat when the server has committed a newer revision.
+    if (active && active.revision > state.activeConversation.revision && !hasDraft()) {
+      await selectConversation(active.id, { focus: false, confirmDraft: false, reload: true });
+    }
+  } catch {
+    // A background refresh is best effort. Manual reload still reports errors.
+  } finally {
+    state.sharedChatRefresh = false;
   }
 }
 
@@ -572,6 +617,8 @@ function setStatus(text) {
 }
 
 function setBusy(isBusy, statusText = "") {
+  const sharedProgress = el("sharedChatProgress");
+  if (sharedProgress && state.requestInProgress) sharedProgress.hidden = true;
   el("exportChatDebug").disabled = state.history.length === 0 || state.storageLoading || state.requestInProgress;
   const status = el("status");
   status.classList.toggle("loading", isBusy);
@@ -645,8 +692,7 @@ function ensureErrorControls() {
   retry.className = "secondary error-retry";
   retry.textContent = "Retry request";
   retry.addEventListener("click", async () => {
-    // The failed provisional history entry was removed before this control was
-    // shown, so one click resubmits the preserved draft exactly once.
+    // Send reuses a saved user message when the restored draft is unchanged.
     if (state.requestInProgress || state.storageLoading) return;
     retry.disabled = true;
     try {
@@ -2055,6 +2101,9 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
   if (requestBody) {
     requestBody.jobId = jobId;
     requestBody.keepWorking = state.activeKeepWorking;
+    // Associate the job with the acknowledged prompt, including prepared
+    // attachments. Never publish progress for an unsaved draft or a new revision.
+    if (state.activeSavedChat) requestBody.savedChat = state.activeSavedChat;
     if (state.recovery) rememberRecovery({ jobId, stage: renderOutput ? "main" : "final", accepted: false });
   }
   if (renderOutput && requestBody) {
@@ -2400,7 +2449,7 @@ async function sendChat() {
 
 async function runChat(recovered) {
   if (state.pendingConversationSummary) {
-    showError("Save the completed response first.", "Use Retry saving; this does not generate another response.");
+    showError("Save the chat first.", "Use Retry saving to save the current transcript.");
     return;
   }
   if (state.settingsPending && !state.requestInProgress) syncSettingsPreferences();
@@ -2447,6 +2496,19 @@ async function runChat(recovered) {
   const userContent = prompt || "Describe the attached image or PDF.";
   const directAttachments = state.images.map((img) => img.base64);
   const attachmentLabel = attachmentSummary(state.images, pendingPdfs);
+  const lastMessage = state.history.at(-1);
+  const failed = state.failedSubmission;
+  const resumingSavedSubmission = recovered?.turn.submitted === true;
+  // The restored composer is a retry of the same message when its content and
+  // attachments match. An edited draft is a new message and keeps the old one.
+  const retryingSavedSubmission = !recovered && failed && failed.message === lastMessage
+    && lastMessage.content === userContent
+    && failed.images.length === state.images.length && failed.images.every((image, index) => image === state.images[index])
+    && failed.pdfs.length === pendingPdfs.length && failed.pdfs.every((pdf, index) => pdf === pendingPdfs[index]);
+  const reuseSubmission = resumingSavedSubmission || retryingSavedSubmission;
+  const userMessage = reuseSubmission ? lastMessage : { role: "user", content: userContent };
+  if (!reuseSubmission && directAttachments.length) userMessage.images = directAttachments;
+  const submission = { message: userMessage, images: [...state.images], pdfs: pendingPdfs };
   // One request ID follows the complete send across every PDF render, model
   // request, retry, and client/server log entry triggered by this action.
   const requestId = recovered?.pointer.id ?? makeConversationId();
@@ -2465,21 +2527,27 @@ async function runChat(recovered) {
   const historyStartIndex = state.history.length;
   const documentsStartIndex = state.documents.length;
 
-  const renderedUserMessage = addMessage(
+  const renderedUserMessage = !reuseSubmission && addMessage(
     "user",
     hasAttachments ? `${userContent}\n\n[${attachmentLabel} attached]` : userContent
   );
 
-  // The bubble becomes the visible owner of the submitted text while the
-  // locked composer stays empty. The catch path restores this exact draft.
+  // Display the submitted text in history while the composer is locked.
+  // Restore the exact editable draft if the send needs another attempt.
   el("prompt").value = "";
   setAttachmentTrayOpen(false);
-  setBusy(true, recovered ? "Reconnecting to response…" : pendingPdfs.length
-    ? pdfPreparationStatus(pendingPdfs[0], 1, pendingPdfs.length) : "Preparing inference…");
+  setBusy(true, recovered ? "Reconnecting to response…" : "Saving message…");
   let assistant = null;
   let stopped = false;
 
   try {
+    if (!reuseSubmission) {
+      state.history.push(userMessage);
+      // Commit text and direct images before model discovery or PDF rendering
+      // can fail. A PDF's extracted context is saved once it is available.
+      if (!recovered) await persistCurrentConversation();
+    }
+    if (!recovered) setBusy(true, "Preparing inference…");
     // Cleanup owns no state needed by this send. Retry it in the background so
     // a stalled DELETE cannot delay healthy model discovery or generation.
     for (const id of state.pendingTurnReleases || []) releaseInferenceTurn(id);
@@ -2523,8 +2591,8 @@ async function runChat(recovered) {
     state.assistantWaitLabel = assistant.pendingLabel;
     setAssistantAnswerText(state.assistantPre, "");
 
-    const currentDocuments = [];
-    if (pendingPdfs.length) {
+    if (pendingPdfs.length && !userMessage.documentIds?.length && !resumingSavedSubmission) {
+      const currentDocuments = [];
       for (const [index, pdf] of pendingPdfs.entries()) {
         setBusy(true, pdfPreparationStatus(pdf, index + 1, pendingPdfs.length));
         if (!pdf.artifact) {
@@ -2532,10 +2600,20 @@ async function runChat(recovered) {
         }
         currentDocuments.push(pdf.artifact);
       }
+      state.documents.push(...currentDocuments);
+      userMessage.documentIds = currentDocuments.map((document) => document.id);
+      if (!recovered) {
+        setBusy(true, "Saving PDF context…");
+        await persistCurrentConversation();
+      }
     }
-    state.documents.push(...currentDocuments);
-    const currentDocumentIds = currentDocuments.map((document) => document.id);
-    const documentImageCount = currentDocuments.reduce((total, document) => total + document.pages.length, 0);
+    const currentDocumentIds = userMessage.documentIds || [];
+    const saved = state.activeConversation;
+    if ((!recovered || resumingSavedSubmission) && saved?.revision > 0) {
+      state.activeSavedChat = { id: saved.id, revision: saved.revision };
+    }
+    const documentImageCount = state.documents.reduce((total, document) =>
+      total + (currentDocumentIds.includes(document.id) ? document.pages.length : 0), 0);
     debugLog("send_start", {
       requestId,
       model,
@@ -2544,13 +2622,8 @@ async function runChat(recovered) {
       numCtx: getContextLength() ?? "default",
       promptChars: userContent.length,
       imageCount: directAttachments.length + documentImageCount,
-      documentCount: currentDocuments.length,
+      documentCount: currentDocumentIds.length,
     });
-    const userMessage = { role: "user", content: userContent };
-    if (directAttachments.length) userMessage.images = directAttachments;
-    if (currentDocumentIds.length) userMessage.documentIds = currentDocumentIds;
-    state.history.push(userMessage);
-
     // Keep raw File objects untouched until persistence succeeds. A failed
     // attempt can then reuse them alongside the restored text draft.
 
@@ -2565,12 +2638,12 @@ async function runChat(recovered) {
     };
     if (!recovered && window.hypermaniaChatRecovery) {
       state.recovery = { id: requestId, finalJobId: makeConversationId() };
-      // Record the pre-send revision and context, not the newest server
-      // revision on reload. A concurrent edit must still conflict honestly.
+      // Recover from the revision that already includes the submitted message.
+      // A concurrent edit must still conflict when the answer is saved.
       await writeRecoveryPiece("turn", {
         draftText, model, thinkValue, includeImages: documentContext.includeImages,
-        summary: state.activeConversation, threadId: state.threadId,
-        history: state.history.slice(0, historyStartIndex), documents: state.documents.slice(0, documentsStartIndex),
+        submitted: true, summary: state.activeConversation, threadId: state.threadId,
+        history: state.history, documents: state.documents,
         images: state.images, pdfs: pendingPdfs, inference: state.activeInference,
         keepWorking: state.activeKeepWorking, systemInstruction: state.activeSystemInstruction,
         contextLength: getContextLength(),
@@ -2628,15 +2701,14 @@ async function runChat(recovered) {
     // Keep the resumed save flag for in-page retries, including when the
     // browser cannot write another checkpoint after recovery.
     state.resumedConversationSave = Boolean(recovered);
-    if (state.recovery) {
+    state.pendingConversationSummary = recovered?.answer?.summary || conversationSaveSummary(model);
+    if (state.recovery && !recovered?.answer) {
       // Save intent precedes the first upload. If the job expires while the
       // browser is reloading, a completed answer can still finish saving.
-      state.pendingConversationSummary = recovered?.answer?.summary || conversationSaveSummary(model);
-      if (!recovered?.answer) {
-        await writeRecoveryPiece("answer", { reply, thinking, summary: state.pendingConversationSummary });
-      }
+      await writeRecoveryPiece("answer", { reply, thinking, summary: state.pendingConversationSummary });
     }
     await persistCurrentConversationSafely();
+    state.failedSubmission = null;
 
     debugLog("send_complete", {
       requestId,
@@ -2654,11 +2726,16 @@ async function runChat(recovered) {
     renderModelMeta();
   } catch (error) {
     if (state.recovery) clearChatRecovery();
-    // A persistence failure happens after both provisional messages have been
-    // added. Restore the exact pre-send history so retry never duplicates a
-    // user or assistant entry, regardless of which request phase failed.
-    state.history.splice(historyStartIndex);
-    state.documents.splice(documentsStartIndex);
+    if (!recovered || resumingSavedSubmission) {
+      state.failedSubmission = submission;
+      // Keep the submitted turn and discard only any provisional model output.
+      state.history.splice(state.history.indexOf(userMessage) + 1);
+    } else {
+      // A checkpoint from before prompt-first saving has no committed user turn.
+      state.history.splice(historyStartIndex);
+      state.documents.splice(documentsStartIndex);
+      renderedUserMessage.row.remove();
+    }
     const diagnostic = extractErrorDetails(error.message || String(error));
     const publicMessage = error.publicMessage
       || (diagnostic.toLowerCase().includes("multimodal")
@@ -2669,15 +2746,18 @@ async function runChat(recovered) {
       : `${publicMessage} Your message and attachments are ready to send again.`;
     const referenceId = error.referenceId || requestId;
 
-    // Restore the exact submitted draft before unlocking the composer so the
-    // user never sees an empty editable field after a failed request.
     el("prompt").value = draftText;
 
-    // The request UI is provisional until a complete answer is saved. Removing
-    // it avoids leaving a stale Thinking indicator or duplicating the failure in
-    // both an assistant bubble and the error banner.
-    renderedUserMessage.row.remove();
     assistant?.answerRow.remove();
+    if (state.pendingConversationSummary) {
+      markActiveChatUnsaved();
+      el("retrySave").hidden = false;
+      showError("The message could not be saved.", error.status === 409
+        ? "This chat changed in another browser. Copy your draft and reload the page to see the latest chat."
+        : "Use Retry saving to keep the message before requesting a response.");
+      endGenerationMonitor("Message save failed.");
+      return;
+    }
     if (error.name === "ChatCanceledError") {
       stopped = true;
       clearError();
@@ -2726,6 +2806,7 @@ async function runChat(recovered) {
     state.activeSystemInstruction = null;
     state.activeInference = null;
     state.resumeJobId = null;
+    state.activeSavedChat = null;
     state.resumedContextLength = null;
     state.activeJobId = null;
     state.stopRequested = false;
@@ -2903,9 +2984,19 @@ function attachFileHandling() {
 
 el("send").addEventListener("click", sendChat);
 el("retrySave").addEventListener("click", async () => {
+  if (state.storageLoading || state.requestInProgress) return;
+  state.storageLoading = true;
   el("retrySave").disabled = true;
-  try { await persistCurrentConversationSafely(); }
-  finally { el("retrySave").disabled = false; }
+  setBusy(true, "Saving chat…");
+  try {
+    await persistCurrentConversationSafely();
+    if (!state.pendingConversationSummary) clearError();
+  }
+  finally {
+    el("retrySave").disabled = false;
+    state.storageLoading = false;
+    setBusy(false);
+  }
 });
 el("reloadHistory").addEventListener("click", async () => {
   if (state.requestInProgress || state.storageLoading || state.pendingConversationSummary || !confirmDraftDiscard("reload saved chats")) return;
@@ -3038,6 +3129,9 @@ async function initializeApp() {
     if (turn.summary) renderStoredConversation(turn.summary);
     await runChat(recovered);
   }
+  // Watch from visible tabs without taking over the sending tab's job or Stop control.
+  setInterval(refreshSharedChats, 4000);
+  document.addEventListener("visibilitychange", refreshSharedChats);
   await loadModels();
   if (window.hypermaniaPreferences.error) showError("Preferences could not be loaded.", window.hypermaniaPreferences.error);
   debugLog("app_loaded", { savedChatCount: state.conversations.length });
