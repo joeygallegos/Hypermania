@@ -18,6 +18,8 @@ const CHUNK_CHARS = 4 * 1024 * 1024;
 const MAX_BLOB_CHARS = 64 * 1024 * 1024;
 const MAX_CONVERSATION_CHARS = 2 * 1024 * 1024 * 1024;
 const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const REQUEST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+const ANSWER_RECEIPT_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
 
 class StorageError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -52,7 +54,7 @@ function openStorage(filename) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;");
     check(db.prepare("PRAGMA quick_check").get().quick_check === "ok", "Storage integrity check failed.", 503);
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    check(version === 0 || version === 1, "Unsupported storage version.", 503);
+    check(version === 0 || version === 1 || version === 2, "Unsupported storage version.", 503);
     if (version === 0) check(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get(),
       "This file belongs to another database; it was not changed.", 503);
     db.exec(`BEGIN IMMEDIATE;
@@ -66,7 +68,10 @@ function openStorage(filename) {
       CREATE TABLE IF NOT EXISTS mutations (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS deleted (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS imports (source TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);
-      PRAGMA user_version=1; COMMIT;`);
+      CREATE TABLE IF NOT EXISTS answer_receipts (request_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+        revision INTEGER NOT NULL, committed_at INTEGER NOT NULL, PRIMARY KEY(request_id,conversation_id,revision));
+      CREATE INDEX IF NOT EXISTS answer_receipts_by_date ON answer_receipts(committed_at);
+      PRAGMA user_version=2; COMMIT;`);
     // DELETE journaling keeps the stopped-service backup procedure simple and
     // avoids WAL files being omitted by an operator copying a live database.
     fs.chmodSync(filename, 0o600);
@@ -126,6 +131,24 @@ function openStorage(filename) {
     check(row, "This chat no longer exists.", 404);
     return { summary: JSON.parse(row.summary), ...JSON.parse(row.context) };
   }
+  function getConversationByThread(threadId) {
+    const matches = db.prepare("SELECT id FROM conversations WHERE lower(json_extract(summary,'$.threadId'))=? LIMIT 2")
+      .all(threadId.toLowerCase());
+    check(matches.length < 2, "More than one saved chat has this thread ID. Use conversationId.", 409);
+    check(matches.length === 1, "This chat no longer exists.", 404);
+    return getConversation(matches[0].id);
+  }
+  function getAnswerReceipts(attempts) {
+    const receipt = db.prepare("SELECT revision FROM answer_receipts WHERE request_id=? AND conversation_id=? ORDER BY revision DESC LIMIT 1");
+    const matchingReceipt = db.prepare("SELECT revision FROM answer_receipts WHERE request_id=? AND conversation_id=? AND revision=? AND committed_at>=?");
+    return attempts.map(({ requestId, conversationId, savedRevision, startedAt }) => {
+      if (!conversationId) return null;
+      // A receipt for a prior revision or for an answer already committed before dispatch is not proof of this attempt's save.
+      if (startedAt !== undefined) return Number.isSafeInteger(savedRevision)
+        ? matchingReceipt.get(requestId.toLowerCase(), conversationId, savedRevision + 1, Date.parse(startedAt))?.revision ?? null : null;
+      return receipt.get(requestId.toLowerCase(), conversationId)?.revision ?? null;
+    });
+  }
   function putChunk(owner, id, part, content) {
     check(validId(owner) && validId(id) && Number.isInteger(part) && part >= 0 && part < MAX_BLOB_CHARS / CHUNK_CHARS);
     check(typeof content === "string" && content.length > 0 && content.length <= CHUNK_CHARS);
@@ -141,7 +164,7 @@ function openStorage(filename) {
     });
   }
   function saveConversation(id, payload) {
-    check(onlyKeys(payload, ["summary", "revision", "schemaVersion", "history", "documents", "blobLengths", "mutationId", "importSource", "importFingerprint"]));
+    check(onlyKeys(payload, ["summary", "revision", "schemaVersion", "history", "documents", "blobLengths", "mutationId", "importSource", "importFingerprint", "answerRequestId"]));
     check(validId(id) && validRevision(payload?.revision));
     const summary = payload.summary;
     check(onlyKeys(summary, ["id", "threadId", "title", "createdAt", "updatedAt", "model", "revision"])
@@ -150,6 +173,9 @@ function openStorage(filename) {
       && Number.isFinite(Date.parse(summary.createdAt)) && Number.isFinite(Date.parse(summary.updatedAt)));
     check(payload.schemaVersion === 2 && Array.isArray(payload.history)
       && payload.history.every(isValidHistoryMessage) && isValidDocumentContext(payload.history, payload.documents));
+    check(payload.answerRequestId === undefined || (typeof payload.answerRequestId === "string"
+      && REQUEST_ID_PATTERN.test(payload.answerRequestId) && !payload.importSource
+      && payload.history.at(-2)?.role === "user" && payload.history.at(-1)?.role === "assistant"), "Invalid answer receipt.");
     // The existing context validators also accept strings for images. Here those
     // strings are immutable blob IDs; only this server resolves them to payloads.
     const references = new Set(payload.history.flatMap((message) => message.images || []));
@@ -165,6 +191,11 @@ function openStorage(filename) {
       const current = db.prepare("SELECT revision FROM conversations WHERE id=?").get(id);
       check(!db.prepare("SELECT 1 FROM deleted WHERE id=?").get(id)
         && (current?.revision || 0) === payload.revision, "This chat changed or was deleted in another browser. Copy the response before reloading.", 409);
+      // A client-supplied UUID alone cannot turn an existing saved answer into a receipt for another attempt.
+      // Confirm that this save appends an answer to a previously committed prompt before replacing that revision.
+      const priorPrompt = payload.answerRequestId && current ? db.prepare(`SELECT
+        json_array_length(context,'$.history') AS length, json_extract(context,'$.history[#-1].role') AS role,
+        json_extract(context,'$.history[#-1].content') AS content FROM conversations WHERE id=?`).get(id) : null;
       for (const blob of references) {
         const parts = db.prepare("SELECT part,length(content) AS size FROM blobs WHERE owner=? AND id=? ORDER BY part").all(id, blob);
         check(parts.length && parts.every((item, index) => item.part === index
@@ -180,6 +211,12 @@ function openStorage(filename) {
       for (const blob of references) insert.run(id, blob);
       db.prepare("DELETE FROM blobs WHERE owner=? AND id NOT IN (SELECT id FROM blob_refs WHERE owner=?)").run(id, id);
       if (payload.importSource) db.prepare("INSERT INTO imports VALUES (?,?)").run(payload.importSource, payload.importFingerprint);
+      // The receipt and answer commit together, even if the client loses the save response.
+      if (priorPrompt?.role === "user" && payload.history.length === priorPrompt.length + 1
+        && priorPrompt.content === payload.history.at(-2).content) {
+        db.prepare("INSERT OR IGNORE INTO answer_receipts VALUES (?,?,?,?)")
+          .run(payload.answerRequestId.toLowerCase(), id, next.revision, Date.now());
+      }
       return next;
     });
   }
@@ -221,6 +258,7 @@ function openStorage(filename) {
   function cleanup() {
     db.prepare("DELETE FROM blobs WHERE created < ? AND NOT EXISTS (SELECT 1 FROM blob_refs r WHERE r.owner=blobs.owner AND r.id=blobs.id)")
       .run(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    db.prepare("DELETE FROM answer_receipts WHERE committed_at < ?").run(Date.now() - ANSWER_RECEIPT_RETENTION_MS);
   }
   function cleanupSafely() {
     // Contention/disk errors may defer staging cleanup; they must not terminate
@@ -230,7 +268,8 @@ function openStorage(filename) {
   cleanupSafely();
   const cleanupTimer = setInterval(cleanupSafely, 60 * 60 * 1000);
   cleanupTimer.unref();
-  return { close: () => { clearInterval(cleanupTimer); db.close(); }, settings, saveSettings, getConversation, saveConversation,
+  return { close: () => { clearInterval(cleanupTimer); db.close(); }, settings, saveSettings, getConversation,
+    getConversationByThread, getAnswerReceipts, saveConversation,
     deleteConversation, putChunk, cleanup, checkImport, importPrompt,
     list: () => db.prepare("SELECT summary FROM conversations ORDER BY json_extract(summary,'$.updatedAt') DESC").all().map((row) => JSON.parse(row.summary)),
     getChunk(owner, id, part) {

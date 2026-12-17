@@ -43,6 +43,7 @@ const state = {
   responseNoticeIsProgress: false,
   settingsPending: false,
   pendingConversationSummary: null,
+  pendingAnswerRequestId: null,
   failedSubmission: null,
   resumedConversationSave: false,
 };
@@ -69,7 +70,7 @@ const CHAT_JOB_HIDDEN_POLL_MS = 2000;
 const CHAT_JOB_FETCH_TIMEOUT_MS = 15000;
 
 
-function debugLog(event, details = {}) {
+function debugLog(event, details = {}, requestId = state.activeRequestId) {
   const payload = {
     event,
     at: new Date().toISOString(),
@@ -78,7 +79,7 @@ function debugLog(event, details = {}) {
 
   fetch("/api/log", {
     method: "POST",
-    headers: traceHeaders(),
+    headers: traceHeaders(requestId),
     body: JSON.stringify(payload),
     keepalive: true,
   }).catch(() => {});
@@ -99,11 +100,11 @@ function isTraceId(value) {
   return /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value || "");
 }
 
-function traceHeaders() {
+function traceHeaders(requestId = state.activeRequestId) {
   return {
     "Content-Type": "application/json",
     "X-Hypermania-Thread-Id": state.threadId,
-    ...(state.activeRequestId ? { "X-Hypermania-Request-Id": state.activeRequestId } : {}),
+    ...(requestId ? { "X-Hypermania-Request-Id": requestId } : {}),
   };
 }
 
@@ -393,8 +394,11 @@ async function persistCurrentConversation() {
       if (await writeRecoveryPiece("save", payload)) state.recoverySave = payload;
     }),
   };
-  const summary = await window.hypermaniaStorage.saveConversation(candidate, state.history, state.documents, undefined, recovery);
+  // Keep the answer's identity after the active send ends so Retry Save and recovery can confirm the same turn.
+  const summary = await window.hypermaniaStorage.saveConversation(candidate, state.history, state.documents,
+    undefined, recovery, state.pendingAnswerRequestId, state.pendingAnswerRequestId || state.activeRequestId);
   state.pendingConversationSummary = null;
+  state.pendingAnswerRequestId = null;
   state.resumedConversationSave = false;
   if (state.recovery) clearChatRecovery();
 
@@ -407,11 +411,15 @@ async function persistCurrentConversation() {
 }
 
 async function persistCurrentConversationSafely() {
+  const requestId = state.pendingAnswerRequestId;
+  if (requestId) debugLog("chat_stage", { stage: "answer_save", outcome: "started" }, requestId);
   try {
     await persistCurrentConversation();
+    if (requestId) debugLog("chat_stage", { stage: "answer_save", outcome: "completed" }, requestId);
     state.historyAvailable = true;
     el("retrySave").hidden = true;
   } catch (error) {
+    if (requestId) debugLog("chat_stage", { stage: "answer_save", outcome: "failed" }, requestId);
     // Persistence is deliberately outside the model-request failure path. The
     // completed answer remains usable in this tab even when storage is full.
     if (error.recoveryConflict) {
@@ -2539,13 +2547,19 @@ async function runChat(recovered) {
   setBusy(true, recovered ? "Reconnecting to response…" : "Saving message…");
   let assistant = null;
   let stopped = false;
+  let processingStage;
 
   try {
     if (!reuseSubmission) {
       state.history.push(userMessage);
       // Commit text and direct images before model discovery or PDF rendering
       // can fail. A PDF's extracted context is saved once it is available.
-      if (!recovered) await persistCurrentConversation();
+      if (!recovered) {
+        processingStage = "prompt_save";
+        debugLog("chat_stage", { stage: processingStage, outcome: "started" });
+        await persistCurrentConversation();
+        debugLog("chat_stage", { stage: processingStage, outcome: "completed" });
+      }
     }
     if (!recovered) setBusy(true, "Preparing inference…");
     // Cleanup owns no state needed by this send. Retry it in the background so
@@ -2559,6 +2573,8 @@ async function runChat(recovered) {
       state.resumedContextLength = recovered.turn.contextLength;
     }
     const turnBody = JSON.stringify({ id: requestId, model, revision: state.inferenceRevision });
+    processingStage = "inference_preparation";
+    if (!recovered) debugLog("chat_stage", { stage: processingStage, outcome: "started" });
     for (let attempt = 0; !recovered && attempt < 3; attempt++) {
       try {
         const turnResponse = await fetch("/api/inference/turns", {
@@ -2584,6 +2600,7 @@ async function runChat(recovered) {
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
+    if (!recovered) debugLog("chat_stage", { stage: processingStage, outcome: "completed" });
     assistant = createAssistantMessage(`Model: ${model} · ${state.activeInference.backend === "llama.cpp" ? "llama.cpp" : "Ollama"}`);
     state.assistantPre = assistant.answerPre;
     state.assistantPendingBubble = assistant.answerNode;
@@ -2592,6 +2609,8 @@ async function runChat(recovered) {
     setAssistantAnswerText(state.assistantPre, "");
 
     if (pendingPdfs.length && !userMessage.documentIds?.length && !resumingSavedSubmission) {
+      processingStage = "pdf_preparation";
+      debugLog("chat_stage", { stage: processingStage, outcome: "started" });
       const currentDocuments = [];
       for (const [index, pdf] of pendingPdfs.entries()) {
         setBusy(true, pdfPreparationStatus(pdf, index + 1, pendingPdfs.length));
@@ -2606,7 +2625,9 @@ async function runChat(recovered) {
         setBusy(true, "Saving PDF context…");
         await persistCurrentConversation();
       }
+      debugLog("chat_stage", { stage: processingStage, outcome: "completed" });
     }
+    processingStage = undefined;
     const currentDocumentIds = userMessage.documentIds || [];
     const saved = state.activeConversation;
     if ((!recovered || resumingSavedSubmission) && saved?.revision > 0) {
@@ -2702,6 +2723,7 @@ async function runChat(recovered) {
     // browser cannot write another checkpoint after recovery.
     state.resumedConversationSave = Boolean(recovered);
     state.pendingConversationSummary = recovered?.answer?.summary || conversationSaveSummary(model);
+    state.pendingAnswerRequestId = requestId;
     if (state.recovery && !recovered?.answer) {
       // Save intent precedes the first upload. If the job expires while the
       // browser is reloading, a completed answer can still finish saving.
@@ -2725,6 +2747,7 @@ async function runChat(recovered) {
     setAttachmentTrayOpen(false);
     renderModelMeta();
   } catch (error) {
+    if (processingStage) debugLog("chat_stage", { stage: processingStage, outcome: "failed" });
     if (state.recovery) clearChatRecovery();
     if (!recovered || resumingSavedSubmission) {
       state.failedSubmission = submission;

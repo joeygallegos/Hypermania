@@ -44,6 +44,36 @@ test("acknowledged data survives restart, preserves context, and supports atomic
   assert.equal(f.reopen().list().length, 0);
 });
 
+test("version 1 migrates existing chats and answer receipts roll back with the conversation", (t) => {
+  const f = fixture(t);
+  const payload = chat();
+  const id = payload.summary.id;
+  const { history: answerHistory } = payload;
+  f.store.saveConversation(id, { ...payload, history: answerHistory.slice(0, 1) });
+  const requestId = randomUUID();
+  const answer = { ...payload, mutationId: randomUUID(), revision: 1, answerRequestId: requestId };
+  const keys = [{ requestId, conversationId: id }];
+  const sql = new DatabaseSync(f.filename);
+  try {
+    sql.exec("DROP TABLE answer_receipts; PRAGMA user_version=1");
+    assert.equal(f.reopen().getConversation(id).history.length, 1);
+    assert.equal(sql.prepare("PRAGMA user_version").get().user_version, 2);
+    sql.exec("CREATE TRIGGER fail_answer_receipt BEFORE INSERT ON answer_receipts BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END");
+    assert.throws(() => f.store.saveConversation(id, answer), /test receipt failure/);
+    assert.equal(f.store.getConversation(id).summary.revision, 1);
+    assert.deepEqual(f.store.getAnswerReceipts(keys), [null]);
+    sql.exec("DROP TRIGGER fail_answer_receipt");
+  } finally { sql.close(); }
+  assert.equal(f.store.saveConversation(id, answer).revision, 2);
+  assert.equal(f.store.saveConversation(id, answer).revision, 2);
+  assert.deepEqual(f.reopen().getAnswerReceipts(keys), [2]);
+  const unrelatedId = randomUUID();
+  f.store.saveConversation(id, { ...answer, answerRequestId: unrelatedId, revision: 2, mutationId: randomUUID() });
+  assert.deepEqual(f.store.getAnswerReceipts([{ requestId: unrelatedId, conversationId: id }]), [null]);
+  f.store.deleteConversation(id, { revision: 3, mutationId: randomUUID() });
+  assert.deepEqual(f.store.getAnswerReceipts(keys), [2], "deleting the transcript does not undo the historical commit");
+});
+
 test("mixed-backend history survives SQLite reopen while older unattributed messages remain readable", (t) => {
   const f = fixture(t);
   const payload = chat();

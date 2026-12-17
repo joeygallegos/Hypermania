@@ -79,7 +79,7 @@ test("send progress and recovery controls preserve a retryable draft", () => {
   assert.match(app, /const renderedUserMessage = !reuseSubmission && addMessage\([\s\S]*?el\("prompt"\)\.value = "";\s+setAttachmentTrayOpen\(false\);\s+setBusy\(true/);
   assert.match(app, /catch \(error\) \{[\s\S]*?el\("prompt"\)\.value = draftText;[\s\S]*?endGenerationMonitor\("Request failed\. Your message is ready to retry\."\)/);
   assert.match(app, /Keep raw File objects untouched until persistence succeeds/);
-  assert.match(app, /state\.history\.push\(userMessage\);[\s\S]*?if \(!recovered\) await persistCurrentConversation\(\);[\s\S]*?await fetch\("\/api\/inference\/turns"/);
+  assert.match(app, /state\.history\.push\(userMessage\);[\s\S]*?if \(!recovered\) \{[^}]*?processingStage = "prompt_save";[^}]*?\}[\s\S]*?await persistCurrentConversation\(\);[\s\S]*?await fetch\("\/api\/inference\/turns"/);
 });
 
 test("dynamic updates use focused alerts instead of announcing the whole transcript", () => {

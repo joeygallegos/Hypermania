@@ -8,14 +8,14 @@
         return (letter === "x" ? random : (random & 3) | 8).toString(16);
       });
   }
-  async function request(route, method = "GET", body) {
+  async function request(route, method = "GET", body, trace = {}) {
     let response;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 60000);
     try {
       response = await fetch(`/api/storage/${route}`, { method, cache: "no-store",
         signal: controller.signal,
-        headers: { "Content-Type": "application/json", "X-Hypermania-Storage": "1" },
+        headers: { "Content-Type": "application/json", "X-Hypermania-Storage": "1", ...trace },
         body: body === undefined ? undefined : JSON.stringify(body) });
       const result = await response.json();
       if (!response.ok) {
@@ -73,7 +73,7 @@
       }
     }, record);
   }
-  async function prepare(owner, history, documents, imported = false) {
+  async function prepare(owner, history, documents, imported = false, trace) {
     useOwner(owner);
     let sequence = 0;
     const lengths = {};
@@ -94,7 +94,7 @@
           // Imports fingerprint originals before writing so an already imported
           // record stays skipped even when its server copy has since been deleted.
           const result = imported ? await request("hash", "POST", { content: chunk })
-            : await request(`chunks/${owner}/${id}/${part}`, "PUT", { content: chunk });
+            : await request(`chunks/${owner}/${id}/${part}`, "PUT", { content: chunk }, trace);
           if (imported) uploads.push({ id, part, content: chunk });
           hashes.push(result.hash);
         }
@@ -143,12 +143,14 @@
     if (receipt) error.recoveryConflict = { summary: current?.summary ?? null };
     throw error;
   }
-  async function saveConversation(summary, history, documents, importSource, recovery) {
+  async function saveConversation(summary, history, documents, importSource, recovery, answerRequestId, requestId = answerRequestId) {
+    const trace = requestId ? { "X-Hypermania-Request-Id": requestId,
+      ...(summary.threadId ? { "X-Hypermania-Thread-Id": summary.threadId } : {}) } : {};
     if (recovery?.payload) {
       // Returning the original receipt requires the exact body even when the
       // previous page lost its acknowledgment after the server committed.
       useOwner(summary.id);
-      const result = await request(`conversations/${summary.id}`, "PUT", recovery.payload);
+      const result = await request(`conversations/${summary.id}`, "PUT", recovery.payload, trace);
       const current = await checkRecoveredRevision(summary.id, result.revision, true);
       await cacheSavedAttachments(summary.id, history, documents, current);
       pendingSaves.delete(summary.id);
@@ -162,9 +164,10 @@
       // an upload fails, a same-page retry can still reuse all existing IDs.
       await cacheSavedAttachments(summary.id, history, documents, base);
     }
-    const prepared = await prepare(summary.id, history, documents, Boolean(importSource));
+    const prepared = await prepare(summary.id, history, documents, Boolean(importSource), trace);
     const { digests, uploads, ...context } = prepared;
     const payload = { summary, revision: summary.revision || 0, schemaVersion: 2, ...context };
+    if (answerRequestId) payload.answerRequestId = answerRequestId;
     if (importSource) {
       payload.importSource = importSource;
       payload.importFingerprint = (await request("hash", "POST", {
@@ -181,7 +184,7 @@
       pendingSaves.set(summary.id, pending);
     }
     await recovery?.checkpoint?.(pending.payload);
-    const result = await request(`conversations/${summary.id}`, "PUT", pending.payload);
+    const result = await request(`conversations/${summary.id}`, "PUT", pending.payload, trace);
     pendingSaves.delete(summary.id);
     return result;
   }

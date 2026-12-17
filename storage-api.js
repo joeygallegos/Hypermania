@@ -4,31 +4,48 @@ const { createHash, randomUUID } = require("node:crypto");
 const { openStorage, StorageError } = require("./storage");
 const { environmentConfig } = require("./inference-config");
 
-function createStorageApi({ readBody, log, conversationProgress, filename = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite"), publicOrigin = process.env.HYPERMANIA_ORIGIN }) {
-  if (!path.isAbsolute(filename)) throw new Error("HYPERMANIA_DATA_FILE must be an absolute file path.");
-  const resolved = path.resolve(filename);
-  function canonical(candidate) {
-    let parent = candidate;
-    while (!fs.existsSync(parent) && path.dirname(parent) !== parent) parent = path.dirname(parent);
-    return path.resolve(fs.realpathSync(parent), path.relative(parent, candidate));
+function canonicalFilePath(candidate) {
+  candidate = path.resolve(candidate);
+  let parent = candidate;
+  // A dangling symlink still exists. Walking past it can allow a write to create its target under public/.
+  for (;;) {
+    try { fs.lstatSync(parent); break; }
+    catch (error) {
+      if (error.code !== "ENOENT" || path.dirname(parent) === parent) throw error;
+      parent = path.dirname(parent);
+    }
   }
+  return path.resolve(fs.realpathSync(parent), path.relative(parent, candidate));
+}
+
+function assertOutsideStaticDirectories(filename, label) {
+  const resolved = path.resolve(filename);
   function within(root, candidate) {
     const relative = path.relative(root, candidate);
     // path.relative honors Windows' case-insensitive path comparison.
     return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
   }
   for (const root of [path.join(__dirname, "public"), path.join(__dirname, "node_modules", "katex", "dist")]) {
-    if (within(root, resolved) || within(canonical(root), canonical(resolved))) throw new Error("The storage file must be outside static asset directories.");
+    if (within(root, resolved) || within(canonicalFilePath(root), canonicalFilePath(resolved))) throw new Error(`The ${label} must be outside static asset directories.`);
   }
+}
+
+function createStorageApi({ readBody, log, traceContext, conversationProgress, filename = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite"), publicOrigin = process.env.HYPERMANIA_ORIGIN }) {
+  if (!path.isAbsolute(filename)) throw new Error("HYPERMANIA_DATA_FILE must be an absolute file path.");
+  assertOutsideStaticDirectories(filename, "storage file");
   if (publicOrigin && new URL(publicOrigin).origin !== publicOrigin) throw new Error("HYPERMANIA_ORIGIN must be an exact HTTP(S) origin without a trailing slash.");
   if (publicOrigin && !/^https?:\/\//.test(publicOrigin)) throw new Error("HYPERMANIA_ORIGIN must use HTTP(S).");
   let store;
   try { store = openStorage(filename); }
   catch { console.error("Server storage is unavailable. Check the data file and permissions; existing data was preserved."); }
 
-  function inferenceConfig() {
+  function requireStore() {
     if (!store) throw new StorageError(503, "Server storage is unavailable.");
-    const saved = store.settings("inference");
+    return store;
+  }
+
+  function inferenceConfig() {
+    const saved = requireStore().settings("inference");
     // Do not even parse environment defaults once a durable configuration exists.
     // A changed service environment must not override the operator's saved values.
     return saved.value === null ? { revision: 0, value: environmentConfig() } : saved;
@@ -128,13 +145,20 @@ function createStorageApi({ readBody, log, conversationProgress, filename = proc
     } catch (error) {
       const status = error instanceof StorageError ? error.status : 503;
       // SQLite errors can contain file paths or bound data; log only safe codes.
-      if (status === 503) await log({ source: "storage", event: "operation_failed", code: String(error.code || "unavailable").slice(0, 80) });
+      const tracedSave = req.method === "PUT" && req.headers["x-hypermania-request-id"]
+        && /^\/api\/storage\/(conversations|chunks)\//.test(req.url);
+      // Record the server's result even if the tab closes before client telemetry is sent.
+      if (status === 503 || tracedSave) await log({ source: "storage", event: "operation_failed", ...traceContext?.(req),
+        status, code: String(error.code || "unavailable").slice(0, 80) });
       reply(status, { error: status === 503 ? "Server storage is unavailable. Your work is still in this page; retry saving." : error.message });
     }
   }
   handleStorage.inferenceConfig = inferenceConfig;
+  handleStorage.diagnosticConversation = ({ conversationId, threadId }) => conversationId
+    ? requireStore().getConversation(conversationId) : requireStore().getConversationByThread(threadId);
+  handleStorage.answerReceipts = (attempts) => requireStore().getAnswerReceipts(attempts);
   handleStorage.isSameOrigin = isSameOrigin;
   handleStorage.close = () => store?.close();
   return handleStorage;
 }
-module.exports = { createStorageApi };
+module.exports = { createStorageApi, assertOutsideStaticDirectories, canonicalFilePath };

@@ -21,10 +21,12 @@ function harness(keepWorking, beforeHeaders = false) {
     MAX_CHAT_JOB_CHARS: 8 * 1024 * 1024,
     MAX_CHAT_JOBS: 50, CHAT_JOB_RETENTION_MS: 6 * 60 * 60 * 1000,
     OLLAMA_TELEMETRY_FIELDS: {}, chatJobs: jobs,
+    diagnostics: { enabled: false },
     setTimeout(callback, delay) { const id = {}; timers.set(id, { at: now + delay, callback }); return id; },
     clearTimeout(id) { timers.delete(id); },
     errorDiagnostic: (error) => error.message,
     appendLogSafely: async (entry) => { logs.push(entry); },
+    finishOllamaAttempt: async () => {},
     requestOllama: async (_target, _body, signal) => {
       const body = new ReadableStream({ start(controller) { streamController = controller; } });
       signal.addEventListener("abort", () => {

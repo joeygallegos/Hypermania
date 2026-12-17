@@ -86,6 +86,26 @@ test("lost save acknowledgment retries the same mutation without another convers
   assert.equal(f.store.list().length, 1);
 });
 
+test("a lost answer save acknowledgment preserves the request UUID across browser recovery", async (t) => {
+  const f = fixture(t);
+  const first = summary();
+  const page = f.page();
+  const prompt = { role: "user", content: "Question" };
+  const history = [prompt, { role: "assistant", content: "Answer" }];
+  const savedPrompt = await page.saveConversation(first, [prompt], []);
+  const requestId = randomUUID();
+  let frozen;
+  f.loseAck();
+  await assert.rejects(page.saveConversation(savedPrompt, history, [], undefined, {
+    checkpoint: (payload) => { frozen = payload; },
+  }, requestId), /retry saving/);
+  assert.equal(frozen.answerRequestId, requestId);
+  assert.deepEqual(f.store.getAnswerReceipts([{ requestId, conversationId: first.id }]), [2]);
+  const recovered = await f.page().saveConversation(savedPrompt, history, [], undefined, { payload: frozen });
+  assert.equal(recovered.revision, 2);
+  assert.equal(f.store.list().length, 1);
+});
+
 test("reload before the save checkpoint reuses committed direct images and PDF pages without downloading them", async (t) => {
   const f = fixture(t);
   const original = summary();

@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { createStorageApi } = require("../storage-api");
+const { randomUUID } = require("node:crypto");
+const { createStorageApi, assertOutsideStaticDirectories } = require("../storage-api");
 
 test("an explicit HTTPS public origin works behind an HTTP proxy without trusting forwarded headers", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "hypermania-api-"));
@@ -29,4 +30,18 @@ test("storage rejects static paths, Windows case aliases, and ambiguous origins 
   for (const filename of filenames) assert.throws(() => createStorageApi({ ...options, filename }), /outside static/);
   assert.throws(() => createStorageApi({ ...options, filename: "relative.sqlite" }), /absolute/);
   assert.throws(() => createStorageApi({ ...options, publicOrigin: "https://example.com/" }), /exact/);
+});
+
+test("a dangling filesystem link cannot bypass the diagnostics static path guard", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "hypermania-log-link-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const target = path.resolve(__dirname, "../public", `missing-${randomUUID()}`);
+  const link = path.join(directory, "link");
+  try { fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir"); }
+  catch (error) {
+    if (error.code === "EPERM" || error.code === "EACCES") { t.skip("Filesystem link creation is unavailable."); return; }
+    throw error;
+  }
+  assert.throws(() => assertOutsideStaticDirectories(path.join(link, "attempt.log"), "attempt log"));
+  assert.equal(fs.existsSync(target), false);
 });

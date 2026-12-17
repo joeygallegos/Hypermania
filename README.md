@@ -60,6 +60,7 @@ Hypermania reads these environment variables at startup:
 | `HYPERMANIA_DATA_FILE` | `<project>/data/hypermania.sqlite` | Absolute SQLite path; must remain outside static asset directories. Use a temporary path for test instances. |
 | `HYPERMANIA_ORIGIN` | Request origin | Exact public origin, such as `https://chat.example.com`, required when a reverse proxy terminates TLS. No trailing slash; forwarded headers are not trusted. |
 | `HYPERMANIA_LOG_FILE` | `<project>/hypermania.log` | Absolute path for the diagnostic log. Use a separate path for test or service instances. |
+| `HYPERMANIA_DIAGNOSTICS_CIDR` | Disabled | One private LAN or loopback subnet allowed to use the diagnostics API, for example `192.168.1.0/24`. Restart after changing it. |
 
 macOS and Linux:
 
@@ -128,6 +129,27 @@ For API clients, `GET /api/inference/models` and `POST /api/inference/model` (JS
 - Each conversation has a stable thread ID. Each send has a separate request ID that follows its PDF rendering, model generation, and log entries. Failed sends preserve the draft and attachments, offer a retry, and show the request ID as a safe support reference.
 - Browser events and server request summaries are appended to `hypermania.log` beside `server.js`. To trace a reported failure, search that file for the request ID shown in the UI; matching entries also include the conversation `threadId` and, for model generations, the server `jobId`.
 
+### LAN diagnostics API
+
+Set `HYPERMANIA_DIAGNOSTICS_CIDR` to your LAN subnet and restart Hypermania. Connect to the server's LAN IP directly and send `X-Hypermania-Diagnostics: 1`. Any client on that subnet can read the diagnostics and saved chats without a token. Keep the log outside static asset directories, restrict access with the host firewall, and block all three paths on public reverse proxies. The processing and attempt APIs accept only their documented filters and return allowlisted metadata from two fixed server-configured files. File paths and raw file downloads are unavailable through these APIs. Log paths are fixed at startup, and runtime file aliases, hard links, and redirected directories are rejected. Rotate logs by renaming or copying regular files into another location; restart after changing their configured location.
+
+1. Discover Ollama attempts without a confirmed final-answer save. Copy the `requestId` from the relevant row. Each upstream dispatch has its own `attemptId`, including fallback jobs. The list includes direct API calls and attempts whose conversation does not exist.
+   ```bash
+   curl -H 'X-Hypermania-Diagnostics: 1' 'http://192.168.1.50:3111/api/chat/attempts?hours=48'
+   ```
+2. Check where that request stalled. The timeline includes processing milestones and any retained job phase and output activity.
+   ```bash
+   curl -H 'X-Hypermania-Diagnostics: 1' 'http://192.168.1.50:3111/api/logs?hours=48&requestId=REQUEST_UUID'
+   ```
+3. If the request has a saved thread, open the transcript using its `threadId` or saved `conversationId`. This returns saved messages and reasoning, plus up to five retained outputs for the current saved prompt revision. Each retained output is capped at 32,768 characters per text field. Use `requestId` to select related retained jobs and `nextBefore` as `before` to read the previous page of saved messages.
+   ```bash
+   curl -H 'X-Hypermania-Diagnostics: 1' 'http://192.168.1.50:3111/api/chat/logs?threadId=THREAD_UUID'
+   ```
+
+The first two routes default to 24 hours, accept 1–168 hours, and support `threadId` and `requestId` filters. Each log read is limited to its last 8 MiB and responses return up to 500 rows. For additional attempt results, pass `nextBefore` as the `before` query parameter. Hypermania stores the metadata-only Ollama attempt journal beside SQLite as `<HYPERMANIA_DATA_FILE>.attempts.log`, independently of browser telemetry and chat transactions. Rotate this file as part of host maintenance and keep it outside static asset directories. Attempt tracking begins when diagnostics are enabled and survives restarts while the journal is retained. Check `coverage` for missing or unreadable files, malformed records, partial trailing records, scan caps, result caps, and attempt write failures since the process started. Retained jobs can supply their UUIDs while the journal is temporarily unavailable; if a dispatch could not be written and the process restarts, its UUID may be lost. A direct API request is canceled when its HTTP client disconnects; retained browser jobs continue according to their existing recovery policy.
+
+An `unconfirmed` dispatch means Hypermania recorded the network attempt but did not observe an upstream response. `no_commit_recorded` means no final-answer receipt matched the saved prompt revision and dispatch time. `unknown` means storage could not be checked or there was no verified saved prompt reference. Set `includeCommitted=1` to include turns with a recorded answer commit. The transcript can include model reasoning and partial text held in memory. It omits attachment data and browser-only drafts, and a restart clears retained outputs.
+
 ## Linux systemd install
 
 From a cloned project directory on a Linux machine, run:
@@ -190,7 +212,7 @@ Preferences load before page controls initialize. **Reload preferences** reads c
 
 Attachment strings are transferred in 4 MiB chunks and stored separately from chat text. Text-only follow-ups reuse stored attachments. Limits are 64 MiB per encoded image (about 48 MiB of original image bytes), 2 GiB of encoded attachment data per chat, and 64 MiB per metadata/prompt-library request. Requests exceeding limits fail explicitly without truncation. Prompt libraries support up to 10,000 prompts and 10,000 versions per prompt within the request limit. Unreferenced uploads expire after seven days, with cleanup at startup and hourly. Use one Hypermania process per data directory.
 
-For backup, stop Hypermania (for systemd, `sudo systemctl stop hypermania`), copy the entire `data/` directory to a private backup location, then restart. To restore, stop the service, preserve a copy of the current directory, restore the backed-up directory, restore service-account ownership and restrictive permissions (directory `0700`, files `0600` on Linux), then restart. Startup checks SQLite integrity and schema version; the integrity scan takes longer as stored data grows. The synthetic 40 MiB rendered-image fixture is tested, but the 2 GiB ceiling is not a measured capacity guarantee. A corrupt or unsupported database is preserved and storage remains unavailable until repaired/restored. Never copy only the database file while the service is writing. Back up before a future schema upgrade; this release uses schema version 1. Optional backend provenance and the llama.cpp model preference need no schema migration; older application releases may reject new attributed histories, so retain a backup before rolling back.
+For backup, stop Hypermania (for systemd, `sudo systemctl stop hypermania`), copy the entire `data/` directory to a private backup location, then restart. To restore, stop the service, preserve a copy of the current directory, restore the backed-up directory, restore service-account ownership and restrictive permissions (directory `0700`, files `0600` on Linux), then restart. Startup checks SQLite integrity and schema version; the integrity scan takes longer as stored data grows. The synthetic 40 MiB rendered-image fixture is tested, but the 2 GiB ceiling is not a measured capacity guarantee. A corrupt or unsupported database is preserved and storage remains unavailable until repaired/restored. Never copy only the database file while the service is writing. This release automatically upgrades schema 1 to schema 2 to add final-answer receipts. Back up before updating and restore that backup if you roll back to a release that requires schema 1.
 
 ## Security and operations
 

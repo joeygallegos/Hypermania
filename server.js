@@ -12,6 +12,7 @@ const { Readable } = require("stream");
 const { readOllamaError } = require("./ollama-error-response");
 const { normalizeOllamaError } = require("./public/ollama-errors");
 const inferenceBackend = require("./inference-backend");
+const { createDiagnostics, openCanonicalFile } = require("./diagnostics");
 
 const PORT = Number(process.env.PORT || 3111);
 const PUBLIC_DIR = path.join(__dirname, "public");
@@ -31,7 +32,7 @@ function configuredLogFile(value)
   return path.normalize(value);
 }
 
-const LOG_FILE = configuredLogFile(process.env.HYPERMANIA_LOG_FILE);
+let LOG_FILE = configuredLogFile(process.env.HYPERMANIA_LOG_FILE);
 const execFileAsync = promisify(execFile);
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 const MAX_PDF_PAGES = 32;
@@ -111,17 +112,26 @@ function safeStringify(payload)
   }
 }
 
-async function appendLog(entry)
+async function appendLog(entry, flush, filename = LOG_FILE)
 {
   const line = `${stamp()} ${safeStringify(entry)}\n`;
-  await fs.promises.appendFile(LOG_FILE, line, "utf8");
+  // A replaced log must never hold an inference dispatch waiting for a FIFO reader.
+  // Open without blocking where supported and verify the opened handle, including after log rotation.
+  const { O_WRONLY, O_APPEND, O_CREAT } = fs.constants;
+  const file = await openCanonicalFile(filename, O_WRONLY | O_APPEND | O_CREAT, 0o600);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("Diagnostic log is not a regular file.");
+    await file.appendFile(line, "utf8");
+    if (flush) await file.sync();
+  } finally { await file.close(); }
 }
 
-async function appendLogSafely(entry)
+async function appendLogSafely(entry, flush = false, filename = LOG_FILE)
 {
   try
   {
-    await appendLog(entry);
+    await appendLog(entry, flush, filename);
+    return true;
   } catch (error)
   {
     // Logging is best-effort so an unavailable log file cannot replace the
@@ -132,6 +142,7 @@ async function appendLogSafely(entry)
       message: error.message || "Could not write the Hypermania log.",
       originalEntry: entry,
     }));
+    return false;
   }
 }
 
@@ -249,6 +260,42 @@ function requestOllama(targetPath, body, signal, base = getOllamaBase())
   });
 }
 
+async function requestTrackedOllama(targetPath, body, signal, base, attempt)
+{
+  if (!attempt) return requestOllama(targetPath, body, signal, base);
+  signal?.throwIfAborted();
+  attempt.attemptId = randomUUID();
+  attempt.startedAt = Date.now();
+  // Sync this record independently of SQLite before sending. Only a response proves contact.
+  await recordOllamaAttempt(attempt, "dispatch");
+  try
+  {
+    signal?.throwIfAborted();
+    const response = await requestOllama(targetPath, body, signal, base);
+    attempt.upstreamStatus = response.status;
+    await recordOllamaAttempt(attempt, "response");
+    return response;
+  } catch (error)
+  {
+    if (attempt.kind === "direct") await finishOllamaAttempt(attempt, signal?.aborted ? "canceled" : "failed",
+      signal?.aborted ? undefined : "transport_error");
+    throw error;
+  }
+}
+
+async function finishOllamaAttempt(attempt, status, reason)
+{
+  if (attempt?.attemptId) await recordOllamaAttempt(attempt, "finished", { status, reason });
+}
+
+async function recordOllamaAttempt(attempt, event, detail = {})
+{
+  // Browser telemetry has its own log, so even a flood of that data cannot bury dispatch UUIDs.
+  if (!await appendLogSafely({ ...attempt, source: "upstream_attempt", event, ...detail }, true, ATTEMPT_LOG_FILE)) {
+    attemptLogWriteFailures++;
+  }
+}
+
 function sendJson(res, status, payload)
 {
   const body = JSON.stringify(payload);
@@ -274,12 +321,17 @@ function sendText(res, status, body, contentType = "text/plain; charset=utf-8")
   res.end(body);
 }
 
-function serveStatic(req, res)
+async function serveStatic(req, res)
 {
   const urlPath = req.url === "/" ? "/index.html" : req.url.split("?")[0];
   const katexPrefix = "/vendor/katex/";
   const root = urlPath.startsWith(katexPrefix) ? KATEX_DIST_DIR : PUBLIC_DIR;
   const relativePath = urlPath.startsWith(katexPrefix) ? urlPath.slice(katexPrefix.length) : urlPath;
+  // Asset URLs use forward slashes and cannot select Windows drive paths or alternate data streams.
+  if (relativePath.includes(":") || relativePath.includes("\\") || relativePath.includes("\0")) {
+    sendText(res, 403, "Forbidden");
+    return;
+  }
   const filePath = path.resolve(root, relativePath.replace(/^[/\\]+/, ""));
   if (filePath !== root && !filePath.startsWith(`${root}${path.sep}`))
   {
@@ -287,37 +339,46 @@ function serveStatic(req, res)
     return;
   }
 
-  fs.readFile(filePath, (err, data) =>
-  {
-    if (err)
-    {
-      sendText(res, 404, "Not found");
+  let data;
+  try {
+    const [actualRoot, actualFile] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(filePath)]);
+    const relative = path.relative(actualRoot, actualFile);
+    // Lexical traversal protection is insufficient if a static directory contains a symbolic link or junction.
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      sendText(res, 403, "Forbidden");
       return;
     }
+    // Reject hard-link aliases as well as symbolic links escaping the asset root.
+    const file = await openCanonicalFile(actualFile, fs.constants.O_RDONLY);
+    try { data = await file.readFile(); }
+    finally { await file.close(); }
+  } catch {
+    sendText(res, 404, "Not found");
+    return;
+  }
 
-    const ext = path.extname(filePath).toLowerCase();
-    const types = {
-      ".html": "text/html; charset=utf-8",
-      ".js": "text/javascript; charset=utf-8",
-      ".css": "text/css; charset=utf-8",
-      ".json": "application/json; charset=utf-8",
-      ".png": "image/png",
-      ".jpg": "image/jpeg",
-      ".jpeg": "image/jpeg",
-      ".svg": "image/svg+xml",
-      ".woff": "font/woff",
-      ".woff2": "font/woff2",
-    };
+  const ext = path.extname(filePath).toLowerCase();
+  const types = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+  };
 
-    res.writeHead(200, {
-      "Content-Type": types[ext] || "application/octet-stream",
-      "Content-Length": data.length,
-      // Revalidate deployed assets so an ordinary reload cannot keep an old
-      // client error contract while the server is already running new code.
-      "Cache-Control": "no-cache",
-    });
-    res.end(data);
+  res.writeHead(200, {
+    "Content-Type": types[ext] || "application/octet-stream",
+    "Content-Length": data.length,
+    // Revalidate deployed assets so an ordinary reload cannot keep an old
+    // client error contract while the server is already running new code.
+    "Cache-Control": "no-cache",
   });
+  res.end(data);
 }
 
 async function readBody(req, maxBytes = Infinity)
@@ -360,7 +421,12 @@ async function readBody(req, maxBytes = Infinity)
 async function handleLog(req, res)
 {
   const trace = getTraceContext(req);
-  const body = await readBody(req);
+  let body;
+  try { body = await readBody(req, 16 * 1024); }
+  catch (error) {
+    if (error.statusCode === 413) { sendError(res, 413, "Client log entry is too large.", trace.requestId); return; }
+    throw error;
+  }
   let payload = {};
   try
   {
@@ -508,6 +574,7 @@ async function handlePdfRender(req, res)
       ? payload.attachmentCount
       : undefined;
     const pdf = getPdfPayload(payload);
+    await appendLogSafely({ source: "pdf", event: "render_started", ...trace, attachmentIndex, attachmentCount });
     tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "hypermania-pdf-"));
     const inputPath = path.join(tempDir, "source.pdf");
     const outputPrefix = path.join(tempDir, "page");
@@ -599,6 +666,12 @@ async function handlePdfRender(req, res)
 
 async function proxy(req, res, targetPath)
 {
+  // Unlike retained jobs, a direct proxy has no recovery owner after its HTTP client disconnects.
+  const controller = targetPath === "/api/chat" ? new AbortController() : undefined;
+  if (controller) {
+    res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+    if (res.destroyed) controller.abort();
+  }
   const trace = getTraceContext(req);
   const body = await readBody(req);
   await appendLogSafely({
@@ -610,10 +683,12 @@ async function proxy(req, res, targetPath)
     bytes: body.length,
   });
 
-  const response = await requestOllama(targetPath, body);
+  const attempt = diagnostics.enabled && targetPath === "/api/chat" ? { ...trace, kind: "direct" } : undefined;
+  const response = await requestTrackedOllama(targetPath, body, controller?.signal, getOllamaBase(), attempt);
 
   if (!response.ok)
   {
+    await finishOllamaAttempt(attempt, "failed", "upstream_http_error");
     const details = await response.text();
     await appendLogSafely({
       source: "proxy",
@@ -641,6 +716,7 @@ async function proxy(req, res, targetPath)
 
   if (!response.body)
   {
+    await finishOllamaAttempt(attempt, "failed", "upstream_empty_response");
     await appendLogSafely({
       source: "proxy",
       event: "response_empty_body",
@@ -654,19 +730,24 @@ async function proxy(req, res, targetPath)
 
   const reader = response.body.getReader();
   let total = 0;
+  let receivedAll = false;
   try
   {
     while (true)
     {
       const { done, value } = await reader.read();
+      controller?.signal.throwIfAborted();
       if (done) break;
       total += value.length;
       res.write(Buffer.from(value));
     }
+    receivedAll = true;
   } finally
   {
+    const clientDisconnected = controller?.signal.aborted;
     reader.releaseLock();
-    res.end();
+    if (receivedAll) res.end();
+    else res.destroy();
     await appendLogSafely({
       source: "proxy",
       event: "request_end",
@@ -675,6 +756,8 @@ async function proxy(req, res, targetPath)
       status: response.status,
       bytes: total,
     });
+    const status = receivedAll ? "complete" : clientDisconnected ? "canceled" : "failed";
+    await finishOllamaAttempt(attempt, status, status === "failed" ? "transport_error" : undefined);
   }
 }
 
@@ -743,8 +826,12 @@ function observeOllamaTelemetry(job, text, flush = false)
       job.ollamaError = normalizeOllamaError(payload.error);
       throw Object.assign(new Error("Ollama reported a generation error."), { code: "OLLAMA_STREAM_ERROR" });
     }
-    if (payload?.message?.content) job.phase = "generating";
-    else if (payload?.message?.thinking && job.phase !== "generating") job.phase = "thinking";
+    const hasAnswer = typeof payload?.message?.content === "string" && payload.message.content.length > 0;
+    const hasThinking = typeof payload?.message?.thinking === "string" && payload.message.thinking.length > 0;
+    // Headers, keepalives, and terminal counters are independent of visible model output.
+    if (hasAnswer || hasThinking) job.lastOutputAt = Date.now();
+    if (hasAnswer) job.phase = "generating";
+    else if (hasThinking && job.phase !== "generating") job.phase = "thinking";
     if (payload?.done !== true) continue;
 
     // Model output, prompts, images, filenames, and context are deliberately
@@ -768,6 +855,11 @@ async function runChatJob(job, body)
   let reader;
   let failure = "transport_error";
   const controller = job.controller;
+  const attempt = diagnostics.enabled && job.inference?.backend !== "llama.cpp"
+    ? { requestId: job.requestId, threadId: job.threadId, jobId: job.id,
+      conversationId: job.savedChat?.id, savedRevision: job.savedChat?.revision, kind: "job" }
+    : undefined;
+  job.diagnosticAttempt = attempt;
   // Keep-working jobs have no generation deadline. Short polling requests and
   // retention limits remain independent of how long Ollama needs to generate.
   const timeout = job.keepWorking ? null : setTimeout(() =>
@@ -780,9 +872,12 @@ async function runChatJob(job, body)
   {
     if (job.status === "canceled") return;
     if (job.inferenceError) throw Object.assign(new Error(job.inferenceError), { code: "INFERENCE_CONFIG_UNAVAILABLE" });
+    const transport = attempt
+      ? (target, upstreamBody, signal, base) => requestTrackedOllama(target, upstreamBody, signal, base, attempt)
+      : requestOllama;
     const response = job.inference
-      ? await inferenceBackend.requestChat(job.inference, JSON.parse(body.toString("utf8")), controller.signal, requestOllama)
-      : await requestOllama("/api/chat", body, controller.signal);
+      ? await inferenceBackend.requestChat(job.inference, JSON.parse(body.toString("utf8")), controller.signal, transport)
+      : await transport("/api/chat", body, controller.signal);
 
     if (!response.ok)
     {
@@ -855,6 +950,7 @@ async function runChatJob(job, body)
     job.controller = null;
     job.updatedAt = Date.now();
     if (job.turnId) inferenceTurns.touch(job.turnId);
+    await finishOllamaAttempt(attempt, job.status, job.errorDetails);
     await appendLogSafely({
       source: "chat_job",
       event: "finished",
@@ -952,6 +1048,7 @@ async function handleChatJobs(req, res)
       sendError(res, 503, "Too many responses are being retained. Try again later.", trace.requestId);
       return;
     }
+    const startedAt = Date.now();
     const job = {
       id,
       ...trace,
@@ -971,7 +1068,8 @@ async function handleChatJobs(req, res)
       error: "",
       telemetry: {},
       telemetryBuffer: "",
-      updatedAt: Date.now(),
+      startedAt,
+      updatedAt: startedAt,
     };
     if (job.inference && payload.model !== job.inference.model) {
       sendError(res, 400, "The model differs from the active inference turn.", trace.requestId);
@@ -1047,11 +1145,26 @@ async function handleChatJobs(req, res)
 }
 
 const DATA_FILE = process.env.HYPERMANIA_DATA_FILE || path.join(__dirname, "data", "hypermania.sqlite");
+let ATTEMPT_LOG_FILE = `${DATA_FILE}.attempts.log`;
+let attemptLogWriteFailures = 0;
+const { createStorageApi, assertOutsideStaticDirectories, canonicalFilePath } = require("./storage-api");
+assertOutsideStaticDirectories(LOG_FILE, "diagnostic log");
+LOG_FILE = canonicalFilePath(LOG_FILE);
+const resolvedStorage = canonicalFilePath(DATA_FILE);
+if (!path.relative(LOG_FILE, resolvedStorage)) throw new Error("The diagnostic log must be separate from storage.");
+if (process.env.HYPERMANIA_DIAGNOSTICS_CIDR) {
+  // Static routes have different access rules; neither diagnostics file may be published as an asset.
+  assertOutsideStaticDirectories(ATTEMPT_LOG_FILE, "attempt log");
+  ATTEMPT_LOG_FILE = canonicalFilePath(ATTEMPT_LOG_FILE);
+  if (!path.relative(LOG_FILE, ATTEMPT_LOG_FILE) || !path.relative(resolvedStorage, ATTEMPT_LOG_FILE)) {
+    throw new Error("The diagnostic log must be separate from storage and the attempt log.");
+  }
+}
 // Check the actual service account before listening, rather than presenting a
 // working chat UI whose saves/logging fail because only an SSH user has access.
 require("./startup-permissions").checkStartupPermissions({ codeDirectory: __dirname, dataFile: DATA_FILE, logFile: LOG_FILE });
-const handleStorage = require("./storage-api").createStorageApi({
-  readBody, log: appendLogSafely, filename: DATA_FILE,
+const handleStorage = createStorageApi({
+  readBody, log: appendLogSafely, traceContext: getTraceContext, filename: DATA_FILE,
   conversationProgress: (conversations) => {
     pruneChatJobs();
     const progress = new Map();
@@ -1071,9 +1184,21 @@ const inferenceTurns = require("./inference-turns").createInferenceTurns({
   configuration: getInferenceConfiguration,
   isActive: (id) => [...chatJobs.values()].some((job) => job.turnId === id && job.status === "running"),
 });
+const diagnostics = createDiagnostics({ cidr: process.env.HYPERMANIA_DIAGNOSTICS_CIDR, logFile: LOG_FILE,
+  attemptLogFile: ATTEMPT_LOG_FILE, getAttemptWriteFailures: () => attemptLogWriteFailures,
+  storage: handleStorage,
+  getJobs: (now) => [...chatJobs.values()].filter((job) => job.status === "running" || job.updatedAt >= now - CHAT_JOB_RETENTION_MS),
+});
 
 const server = http.createServer(async (req, res) =>
 {
+  const route = req.url.split("?")[0];
+  // These private routes take precedence over the legacy log/chat prefixes and their wildcard CORS.
+  if (diagnostics.matches(route))
+  {
+    await diagnostics.handle(req, res, route);
+    return;
+  }
   // Storage owns its security policy, including OPTIONS, before proxy CORS.
   if (req.url.split("?")[0].startsWith("/api/storage/")
     || ["/api/inference/config", "/api/ollama/config"].includes(req.url.split("?")[0]))
@@ -1094,7 +1219,6 @@ const server = http.createServer(async (req, res) =>
 
   try
   {
-    const route = req.url.split("?")[0];
     if (route === "/api/inference/models" || route === "/api/inference/model")
     {
       res.setHeader("Cache-Control", "no-store");
@@ -1148,8 +1272,9 @@ const server = http.createServer(async (req, res) =>
       return;
     }
 
-    if (req.url.startsWith("/api/log"))
+    if (route === "/api/log")
     {
+      if (req.method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
       await handleLog(req, res);
       return;
     }
@@ -1166,13 +1291,14 @@ const server = http.createServer(async (req, res) =>
       return;
     }
 
-    if (req.url.startsWith("/api/chat"))
+    if (route === "/api/chat")
     {
+      if (req.method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
       await proxy(req, res, "/api/chat");
       return;
     }
 
-    serveStatic(req, res);
+    await serveStatic(req, res);
   } catch (error)
   {
     const trace = getTraceContext(req);
@@ -1185,6 +1311,8 @@ const server = http.createServer(async (req, res) =>
       message: errorDiagnostic(error),
     });
     const expected = error.code === "INFERENCE_CONFIG_UNAVAILABLE" || error.code === "INFERENCE_INPUT";
+    // A direct stream may already have committed headers when the upstream connection fails.
+    if (res.headersSent || res.destroyed) { if (!res.writableEnded) res.destroy(); return; }
     sendError(res, expected ? error.statusCode || 503 : 500,
       expected ? error.message : "Unexpected server error. Check the server log and try again.", trace.requestId);
   }
