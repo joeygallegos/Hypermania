@@ -157,6 +157,11 @@ function createStorageApi({ readBody, log, traceContext, conversationProgress, f
   handleStorage.diagnosticConversation = ({ conversationId, threadId }) => conversationId
     ? requireStore().getConversation(conversationId) : requireStore().getConversationByThread(threadId);
   handleStorage.answerReceipts = (attempts) => requireStore().getAnswerReceipts(attempts);
+  // The analysis runner resolves private source pages and derived evidence internally.
+  handleStorage.documentAnalysisConversation = (id, revision) => requireStore().documentAnalysisConversation(id, revision);
+  handleStorage.documentAnalysisImage = (id, blobId, expectedLength) => requireStore().documentAnalysisImage(id, blobId, expectedLength);
+  handleStorage.getDocumentAnalysisBatch = (id, cacheKey) => requireStore().getDocumentAnalysisBatch(id, cacheKey);
+  handleStorage.saveDocumentAnalysisBatch = (id, cacheKey, result) => requireStore().saveDocumentAnalysisBatch(id, cacheKey, result);
   handleStorage.isSameOrigin = isSameOrigin;
   handleStorage.close = () => store?.close();
   return handleStorage;

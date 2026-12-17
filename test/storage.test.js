@@ -55,9 +55,9 @@ test("version 1 migrates existing chats and answer receipts roll back with the c
   const keys = [{ requestId, conversationId: id }];
   const sql = new DatabaseSync(f.filename);
   try {
-    sql.exec("DROP TABLE answer_receipts; PRAGMA user_version=1");
+    sql.exec("DROP TABLE document_analysis_batches; DROP TABLE answer_receipts; PRAGMA user_version=1");
     assert.equal(f.reopen().getConversation(id).history.length, 1);
-    assert.equal(sql.prepare("PRAGMA user_version").get().user_version, 2);
+    assert.equal(sql.prepare("PRAGMA user_version").get().user_version, 3);
     sql.exec("CREATE TRIGGER fail_answer_receipt BEFORE INSERT ON answer_receipts BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END");
     assert.throws(() => f.store.saveConversation(id, answer), /test receipt failure/);
     assert.equal(f.store.getConversation(id).summary.revision, 1);
@@ -72,6 +72,82 @@ test("version 1 migrates existing chats and answer receipts roll back with the c
   assert.deepEqual(f.store.getAnswerReceipts([{ requestId: unrelatedId, conversationId: id }]), [null]);
   f.store.deleteConversation(id, { revision: 3, mutationId: randomUUID() });
   assert.deepEqual(f.store.getAnswerReceipts(keys), [2], "deleting the transcript does not undo the historical commit");
+});
+
+test("version 2 migrates private document analysis cache and preserves existing chats", (t) => {
+  const f = fixture(t);
+  const payload = chat();
+  const id = payload.summary.id;
+  f.store.saveConversation(id, payload);
+  const sql = new DatabaseSync(f.filename);
+  try {
+    sql.exec("DROP TABLE document_analysis_batches; PRAGMA user_version=2");
+    assert.deepEqual(f.reopen().documentAnalysisConversation(id, 1).history, payload.history);
+    assert.equal(sql.prepare("PRAGMA user_version").get().user_version, 3);
+  } finally { sql.close(); }
+  assert.throws(() => f.store.documentAnalysisConversation(id, 2), /changed/);
+  assert.throws(() => f.store.documentAnalysisConversation(randomUUID(), 1), /no longer exists/);
+  const key = createHash("sha256").update("document:query:version").digest("hex");
+  const evidence = { findings: [{ page: 1, text: "Payment example" }], coverage: [1] };
+  assert.equal(f.store.getDocumentAnalysisBatch(id, key), null);
+  assert.deepEqual(f.store.saveDocumentAnalysisBatch(id, key, evidence), evidence);
+  assert.deepEqual(f.reopen().getDocumentAnalysisBatch(id, key), evidence);
+  assert.deepEqual(f.store.saveDocumentAnalysisBatch(id, key, { findings: [] }), evidence);
+  assert.throws(() => f.store.saveDocumentAnalysisBatch(id, "bad-key", evidence), /Invalid/);
+  assert.throws(() => f.store.saveDocumentAnalysisBatch(id, "f".repeat(64), { text: "x".repeat(512 * 1024) }), /too large/);
+  const second = chat();
+  f.store.saveConversation(second.summary.id, second);
+  assert.equal(f.store.getDocumentAnalysisBatch(second.summary.id, key), null);
+  const db = new DatabaseSync(f.filename);
+  try {
+    db.exec("CREATE TRIGGER fail_analysis BEFORE INSERT ON document_analysis_batches BEGIN SELECT RAISE(ABORT, 'synthetic cache failure'); END");
+    assert.throws(() => f.store.saveDocumentAnalysisBatch(id, "f".repeat(64), evidence), /synthetic cache failure/);
+    assert.equal(f.store.getDocumentAnalysisBatch(id, "f".repeat(64)), null);
+    db.exec("DROP TRIGGER fail_analysis");
+  } finally { db.close(); }
+  f.store.deleteConversation(id, { revision: 1, mutationId: randomUUID() });
+  assert.equal(f.reopen().getDocumentAnalysisBatch(id, key), null);
+  assert.throws(() => f.store.saveDocumentAnalysisBatch(id, key, evidence), /no longer exists/);
+});
+
+test("document analysis images resolve only complete referenced PDF pages in their conversation", (t) => {
+  const { store } = fixture(t);
+  const payload = chat();
+  const id = payload.summary.id;
+  const pageBlob = randomUUID();
+  const otherBlob = randomUUID();
+  const pageFirst = "A".repeat(CHUNK_CHARS);
+  store.putChunk(id, pageBlob, 0, pageFirst);
+  store.putChunk(id, pageBlob, 1, "BBBB");
+  store.putChunk(id, otherBlob, 0, "CCCC");
+  payload.documents = [{ id: "document", name: "Fixture.pdf", pages: [{ number: 1, text: "", image: pageBlob }] }];
+  payload.history[0].documentIds = ["document"];
+  payload.history[0].images = [otherBlob];
+  payload.blobLengths = { [pageBlob]: CHUNK_CHARS + 4, [otherBlob]: 4 };
+  store.saveConversation(id, payload);
+  assert.equal(store.documentAnalysisImage(id, pageBlob, CHUNK_CHARS + 4), pageFirst + "BBBB");
+  assert.throws(() => store.documentAnalysisImage(id, otherBlob, 4), /unavailable/);
+  assert.throws(() => store.documentAnalysisImage(id, pageBlob, 4), /unavailable/);
+  const second = chat(); store.saveConversation(second.summary.id, second);
+  assert.throws(() => store.documentAnalysisImage(second.summary.id, pageBlob, CHUNK_CHARS + 4), /unavailable/);
+  store.deleteConversation(id, { revision: 1, mutationId: randomUUID() });
+  assert.throws(() => store.documentAnalysisImage(id, pageBlob, CHUNK_CHARS + 4), /no longer exists/);
+});
+
+test("document analysis cache evicts old derived results while keeping source material intact", (t) => {
+  const { store } = fixture(t);
+  const payload = chat();
+  const id = payload.summary.id;
+  payload.history[0].documentIds = ["source"];
+  payload.documents = [{ id: "source", name: "Fixture.pdf", pages: [{ number: 1, text: "Original source text", image: "" }] }];
+  store.saveConversation(id, payload);
+  const key = (index) => index.toString(16).padStart(64, "0");
+  // The aggregate byte cap must still apply even when each individual result is legal.
+  const result = { findings: "a".repeat(500 * 1024) };
+  for (let index = 0; index < 34; index++) store.saveDocumentAnalysisBatch(id, key(index), result);
+  assert.equal(store.getDocumentAnalysisBatch(id, key(0)), null);
+  assert.deepEqual(store.getDocumentAnalysisBatch(id, key(33)), result);
+  assert.equal(store.getConversation(id).documents[0].pages[0].text, "Original source text");
 });
 
 test("mixed-backend history survives SQLite reopen while older unattributed messages remain readable", (t) => {

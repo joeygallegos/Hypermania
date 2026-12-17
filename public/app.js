@@ -54,6 +54,7 @@ const {
   historyHasImages,
   isValidConversationSummary,
   isValidHistoryMessage,
+  isValidDocumentAnalysisProgress,
   toOllamaMessages,
 } = window.hypermaniaChatHistory;
 const {
@@ -269,7 +270,8 @@ function renderStoredConversation(conversation) {
         const attachmentNote = attachmentCount
           ? `\n\n[${attachmentCount} saved attachment${attachmentCount === 1 ? "" : "s"}]`
           : "";
-        addMessage("user", `${message.content}${attachmentNote}`);
+        const user = addMessage("user", `${message.content}${attachmentNote}`);
+        if (message.documentIds?.length) appendDocumentSources(user?.node, message.documentIds);
         continue;
       }
 
@@ -288,6 +290,7 @@ function renderStoredConversation(conversation) {
           ? "(The model completed its reasoning but returned no final answer.)"
           : "(Model returned no visible answer.)");
       }
+      if (message.documentAnalysis) appendDocumentCoverage(assistant.answerNode, message.documentAnalysis);
     }
     scrollMessagesToBottom(true);
   } finally {
@@ -834,7 +837,7 @@ function isSafeLink(url) {
 }
 
 function appendInlineMarkdownTokens(target, source, mathTokens) {
-  const tokenPattern = /(\uE000\d+\uE001|`[^`]*`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|_[^_]+_|\[[^\]]+\]\([^\s)]+\)|https?:\/\/[^\s<]+)/g;
+  const tokenPattern = /(\uE000\d+\uE001|`[^`]*`|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*]+\*|_[^_]+_|\[D\d{1,2}:p\d{1,3}\]|\[[^\]]+\]\([^\s)]+\)|https?:\/\/[^\s<]+)/g;
   let cursor = 0;
 
   for (const match of source.matchAll(tokenPattern)) {
@@ -857,6 +860,17 @@ function appendInlineMarkdownTokens(target, source, mathTokens) {
     } else if (token.startsWith("*") || token.startsWith("_")) {
       node = document.createElement("em");
       appendInlineMarkdownTokens(node, token.slice(1, -1), mathTokens);
+    } else if (/^\[D\d{1,2}:p\d{1,3}\]$/.test(token)) {
+      const [, documentNumber, pageNumber] = /^\[D(\d{1,2}):p(\d{1,3})\]$/.exec(token);
+      const sourceDocument = state.documents?.[Number(documentNumber) - 1];
+      if (sourceDocument?.pages.some((page) => page.number === Number(pageNumber))) {
+        node = document.createElement("button");
+        node.type = "button";
+        node.className = "document-citation";
+        node.textContent = `D${documentNumber} · p. ${pageNumber}`;
+        node.title = sourceDocument.name;
+        node.addEventListener("click", () => showDocumentSource(sourceDocument.id, Number(pageNumber)));
+      }
     } else if (token.startsWith("[")) {
       const linkMatch = token.match(/^\[([^\]]+)\]\(([^\s)]+)\)$/);
       if (linkMatch && isSafeLink(linkMatch[2])) {
@@ -912,7 +926,7 @@ function appendMarkdownParagraph(container, lines) {
 }
 
 function markdownTableCells(line) {
-  return line.trim().replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+  return line.trim().replace(/^\||(?<!\\)\|$/g, "").split(/(?<!\\)\|/).map((cell) => cell.trim().replace(/\\\|/g, "|"));
 }
 
 function isMarkdownTableSeparator(line) {
@@ -1128,6 +1142,58 @@ function createAssistantMessage(meta = "") {
 
 function addMessage(role, content, meta = "") {
   return createMessage(role, content, meta);
+}
+
+function appendDocumentSources(target, documentIds = []) {
+  const sources = state.documents.filter((entry) => documentIds.includes(entry.id));
+  if (!target || !sources.length) return;
+  const details = document.createElement("details");
+  details.className = "document-source-list";
+  const summary = document.createElement("summary");
+  const pageCount = sources.reduce((count, entry) => count + entry.pages.length, 0);
+  summary.textContent = `${sources.length} PDF${sources.length === 1 ? "" : "s"} · ${pageCount} pages`;
+  details.appendChild(summary);
+  for (const source of sources) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary document-source-button";
+    button.textContent = `${source.name} · ${source.pages.length} pages`;
+    button.addEventListener("click", () => showDocumentSource(source.id, source.pages[0].number));
+    details.appendChild(button);
+  }
+  target.appendChild(details);
+}
+
+function appendDocumentCoverage(target, progress) {
+  if (!target || !isValidDocumentAnalysisProgress(progress)) return;
+  const note = document.createElement("p");
+  note.className = "document-coverage";
+  note.textContent = progress.totalBatches === 0
+    ? `Document inventory · ${progress.totalDocuments} PDFs, ${progress.sourcePages} pages available`
+    : `Document coverage · ${progress.completedDocuments}/${progress.totalDocuments} PDFs, ${progress.processedPages}/${progress.sourcePages} pages processed${progress.failedBatches ? ` · ${progress.failedBatches} failed batches` : ""}`;
+  target.appendChild(note);
+}
+
+function showDocumentSource(documentId, pageNumber) {
+  const source = state.documents.find((entry) => entry.id === documentId);
+  const index = source?.pages.findIndex((page) => page.number === pageNumber) ?? -1;
+  if (index < 0) return;
+  const page = source.pages[index];
+  const dialog = el("documentSourceDialog");
+  el("documentSourceTitle").textContent = source.name;
+  el("documentSourcePage").textContent = `Page ${page.number} of ${source.pages.length}`;
+  const image = el("documentSourceImage");
+  image.hidden = !page.image;
+  if (page.image) image.src = `data:image/png;base64,${page.image}`;
+  else image.removeAttribute("src");
+  el("documentSourceText").textContent = page.text || "No native PDF text was available for this page.";
+  const previous = el("documentSourcePrevious");
+  const next = el("documentSourceNext");
+  previous.disabled = index === 0;
+  next.disabled = index === source.pages.length - 1;
+  previous.onclick = () => showDocumentSource(documentId, source.pages[index - 1]?.number);
+  next.onclick = () => showDocumentSource(documentId, source.pages[index + 1]?.number);
+  if (!dialog.open) dialog.showModal();
 }
 
 function renderPreview() {
@@ -1481,6 +1547,11 @@ function renderGenerationStatus() {
   const backendLabel = state.activeInference?.backend === "llama.cpp" ? "llama.cpp" : "Ollama";
   if (state.generationPingFailures >= 2) {
     setBusy(true, `Cannot reach ${backendLabel} — no new model output for ${elapsed}`);
+  } else if (session.phase === "waiting" && session.documentProgress?.phase === "extracting") {
+    const progress = session.documentProgress;
+    setBusy(true, `Analyzing PDFs — ${progress.completedBatches}/${progress.totalBatches} batches, ${progress.completedDocuments}/${progress.totalDocuments} documents`);
+  } else if (session.phase === "waiting" && session.documentProgress?.phase === "aggregating") {
+    setBusy(true, "Combining document evidence…");
   } else if (Date.now() - state.generationLastChunkAt >= 8000) {
     setBusy(true, session.phase === "waiting"
       ? `Waiting for ${backendLabel} — no model output yet (${elapsed})`
@@ -1729,7 +1800,7 @@ function renderModelMeta() {
   container.appendChild(summary);
 
   const hasHistoricalImages = historyHasImages(state.history);
-  const hasPendingAttachments = state.images.length || state.pdfs.length;
+  const hasPendingAttachments = state.images.length;
   // Never imply that switching models discarded earlier images. The user must
   // choose a compatible model or explicitly start a context-free conversation.
   if ((hasHistoricalImages || hasPendingAttachments) && !supportsVision(info, modelName)) {
@@ -1978,6 +2049,7 @@ async function renderPdf(pdf, attachmentIndex, attachmentCount) {
       number: page.pageNumber || index + 1,
       text: typeof page.text === "string" ? page.text : "",
       image: result.images[page.imageIndex ?? index],
+      ...(typeof page.textTruncated === "boolean" && { textTruncated: page.textTruncated }),
     })),
   };
 }
@@ -2098,6 +2170,7 @@ function requestResponseStop() {
 }
 
 async function streamChat(model, messages, thinkValue, documentContext = {}, renderOutput = true) {
+  let documentAnalysis;
   const resumedJobId = state.resumeJobId;
   state.resumeJobId = null;
   const requestBody = resumedJobId ? null : buildRequestBody(model, messages, thinkValue, true, documentContext);
@@ -2112,6 +2185,7 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
     // Associate the job with the acknowledged prompt, including prepared
     // attachments. Never publish progress for an unsaved draft or a new revision.
     if (state.activeSavedChat) requestBody.savedChat = state.activeSavedChat;
+    if (documentContext.mode === "analysis" && state.activeSavedChat) requestBody.documentAnalysis = { mode: "all" };
     if (state.recovery) rememberRecovery({ jobId, stage: renderOutput ? "main" : "final", accepted: false });
   }
   if (renderOutput && requestBody) {
@@ -2337,6 +2411,10 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
       }
       offset = update.offset;
       state.activeJobOffset = offset;
+      if (update.documentProgress && isValidDocumentAnalysisProgress(update.documentProgress)) {
+        if (state.generationSession) state.generationSession.documentProgress = update.documentProgress;
+        if (["complete", "partial"].includes(update.documentProgress.phase)) documentAnalysis = update.documentProgress;
+      }
       if (update.status === "canceled") {
         const error = new Error("Response stopped.");
         error.name = "ChatCanceledError";
@@ -2382,7 +2460,7 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
       scrollMessagesToBottom();
     }
 
-    return { content: full, thinking: cleanThinkingText(thinkingFull) };
+    return { content: full, thinking: cleanThinkingText(thinkingFull), ...(documentAnalysis && { documentAnalysis }) };
   } finally {
     state.activeJobId = null;
     state.wakeChatPoll = null;
@@ -2493,7 +2571,7 @@ async function runChat(recovered) {
     return;
   }
 
-  if (!recovered && hasAttachments && !supportsVision(info, model)) {
+  if (!recovered && hasImages && !supportsVision(info, model)) {
     const message = `The selected model, ${model}, does not support image input.`;
     const hint = imageSupportHint(model);
     showError(message, hint);
@@ -2621,6 +2699,7 @@ async function runChat(recovered) {
       }
       state.documents.push(...currentDocuments);
       userMessage.documentIds = currentDocuments.map((document) => document.id);
+      if (renderedUserMessage?.node) appendDocumentSources(renderedUserMessage.node, userMessage.documentIds);
       if (!recovered) {
         setBusy(true, "Saving PDF context…");
         await persistCurrentConversation();
@@ -2633,8 +2712,9 @@ async function runChat(recovered) {
     if ((!recovered || resumingSavedSubmission) && saved?.revision > 0) {
       state.activeSavedChat = { id: saved.id, revision: saved.revision };
     }
-    const documentImageCount = state.documents.reduce((total, document) =>
-      total + (currentDocumentIds.includes(document.id) ? document.pages.length : 0), 0);
+    const availableDocuments = new Set(state.history.flatMap((message) => message.documentIds || []));
+    const sourcePages = state.documents.reduce((total, document) =>
+      total + (availableDocuments.has(document.id) ? document.pages.length : 0), 0);
     debugLog("send_start", {
       requestId,
       model,
@@ -2642,8 +2722,10 @@ async function runChat(recovered) {
       thinkValue: thinkValue === undefined ? "default" : String(thinkValue),
       numCtx: getContextLength() ?? "default",
       promptChars: userContent.length,
-      imageCount: directAttachments.length + documentImageCount,
+      imageCount: directAttachments.length,
       documentCount: currentDocumentIds.length,
+      availableDocuments: availableDocuments.size,
+      sourcePages,
     });
     // Keep raw File objects untouched until persistence succeeds. A failed
     // attempt can then reuse them alongside the restored text draft.
@@ -2652,7 +2734,7 @@ async function runChat(recovered) {
     renderGenerationStatus();
 
     const documentContext = {
-      mode: "context",
+      mode: availableDocuments.size && state.activeSavedChat ? "analysis" : "context",
       currentDocumentIds,
       query: userContent,
       includeImages: recovered?.turn.includeImages ?? supportsVision(info, model),
@@ -2674,8 +2756,9 @@ async function runChat(recovered) {
     const resumingFinal = recovered?.pointer.stage === "final";
     let reply = recovered?.answer?.reply || "";
     let thinking = recovered?.answer?.thinking || recovered?.thinking || "";
+    let documentAnalysis = recovered?.answer?.documentAnalysis;
     if (!recovered?.answer && !resumingFinal) {
-      ({ content: reply, thinking } = await streamChat(model, state.history, thinkValue, documentContext));
+      ({ content: reply, thinking, documentAnalysis } = await streamChat(model, state.history, thinkValue, documentContext));
     }
     // Streaming is over. Fallback and persistence own their status from here.
     stopGenerationMonitor();
@@ -2703,11 +2786,13 @@ async function runChat(recovered) {
         const fallback = await fetchChatOnce(model, state.history, false, documentContext);
         reply = fallback.content || reply;
         thinking = thinking || fallback.thinking;
+        documentAnalysis ||= fallback.documentAnalysis;
       }
     }
     // Attribute the response to its reserved turn, even if Settings changed
     // during generation. Outbound serializers remove this local provenance.
-    state.history.push({ role: "assistant", content: reply, thinking, model, backend: state.activeInference.backend });
+    state.history.push({ role: "assistant", content: reply, thinking, model, backend: state.activeInference.backend,
+      ...(documentAnalysis && { documentAnalysis }) });
 
     if (reply) {
       renderMarkdown(state.assistantPre, reply);
@@ -2717,6 +2802,7 @@ async function runChat(recovered) {
         ? "(The model completed its reasoning but returned no final answer.)"
         : "(Model returned no visible answer.)");
     }
+    if (documentAnalysis) appendDocumentCoverage(state.assistantPendingBubble || assistant?.answerNode, documentAnalysis);
 
     setBusy(true, "Saving chat...");
     // Keep the resumed save flag for in-page retries, including when the
@@ -2727,7 +2813,7 @@ async function runChat(recovered) {
     if (state.recovery && !recovered?.answer) {
       // Save intent precedes the first upload. If the job expires while the
       // browser is reloading, a completed answer can still finish saving.
-      await writeRecoveryPiece("answer", { reply, thinking, summary: state.pendingConversationSummary });
+      await writeRecoveryPiece("answer", { reply, thinking, summary: state.pendingConversationSummary, ...(documentAnalysis && { documentAnalysis }) });
     }
     await persistCurrentConversationSafely();
     state.failedSubmission = null;
@@ -3035,6 +3121,8 @@ el("newChat").addEventListener("click", () => startNewConversation());
 el("exportChatDebug").addEventListener("click", downloadChatDebug);
 el("modelCapabilitiesButton").addEventListener("click", openModelCapabilities);
 el("closeModelCapabilities").addEventListener("click", () => el("modelCapabilitiesDialog").close());
+el("closeDocumentSource").addEventListener("click", () => el("documentSourceDialog").close());
+el("documentSourceDialog").addEventListener("close", () => el("documentSourceImage").removeAttribute("src"));
 el("modelCapabilitiesDialog").addEventListener("close", () => el("modelCapabilitiesButton").focus());
 el("modelCapabilitiesDialog").addEventListener("click", (event) => {
   // A native dialog handles focus containment and Escape. Only clicks on the

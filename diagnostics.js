@@ -3,6 +3,7 @@ const { O_RDONLY, O_NONBLOCK = 0, O_NOFOLLOW = 0 } = require("node:fs").constant
 const path = require("node:path");
 const { BlockList, isIP } = require("node:net");
 const { StorageError } = require("./storage");
+const { isValidDocumentAnalysisProgress } = require("./public/chat-history");
 
 const ROUTES = ["/api/logs", "/api/chat/logs", "/api/chat/attempts"];
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
@@ -11,7 +12,7 @@ const MAX_PREVIEW_CHARS = 32 * 1024;
 const HOUR = 60 * 60 * 1000;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const CONVERSATION_ID = /^[\w-]{1,128}$/;
-const STAGES = ["prompt_save", "inference_preparation", "pdf_preparation", "chat_title", "answer_save"];
+const STAGES = ["prompt_save", "inference_preparation", "pdf_preparation", "chat_title", "answer_save", "extracting", "aggregating"];
 const OUTCOMES = ["started", "completed", "failed", "skipped"];
 const JOB_STATES = ["running", "complete", "failed", "canceled"];
 const FAILURES = ["invalid_json", "invalid_payload", "capacity", "transport_error", "generation_timeout",
@@ -31,7 +32,8 @@ const EVENTS = {
 const NUMBER_FIELDS = ["status", "upstreamStatus", "bytes", "chars", "promptChars", "replyChars", "thinkingChars",
   "contentChars", "idleSeconds", "failures", "attachmentIndex", "attachmentCount", "imageCount", "documentCount",
   "pages", "inputBytes", "outputBytes", "textPages", "textChars", "totalDurationNs", "loadDurationNs",
-  "promptEvalCount", "promptEvalCachedCount", "promptEvalDurationNs", "evalCount", "evalDurationNs"];
+  "promptEvalCount", "promptEvalCachedCount", "promptEvalDurationNs", "evalCount", "evalDurationNs",
+  "availableDocuments", "sourcePages", "processedPages", "totalBatches", "completedBatches", "failedBatches", "totalDocuments", "completedDocuments"];
 
 function addressType(address) { return isIP(address) === 6 ? "ipv6" : "ipv4"; }
 
@@ -199,6 +201,7 @@ function jobStatus(job, now) {
     lastOutputAt: job.lastOutputAt ? new Date(job.lastOutputAt).toISOString() : null,
     idleMs: job.status === "running" ? Math.max(0, now - (job.lastOutputAt ?? job.startedAt)) : null,
     reason: job.errorDetails, upstreamStatus: job.upstreamStatus,
+    ...(isValidDocumentAnalysisProgress(job.documentProgress) && { documentProgress: job.documentProgress }),
   };
 }
 
@@ -236,7 +239,7 @@ function summarizeAttempts(events) {
     if (event.source !== "upstream_attempt" || !event.attemptId || !event.requestId || !event.kind) continue;
     const attempt = attempts.get(event.attemptId) ?? {
       attemptId: event.attemptId, requestId: event.requestId, jobId: event.jobId,
-      threadId: event.threadId, conversationId: event.conversationId, savedRevision: event.savedRevision, kind: event.kind,
+      threadId: event.threadId, conversationId: event.conversationId, savedRevision: event.savedRevision, kind: event.kind, stage: event.stage,
       startedAt: new Date(event.startedAt ?? event.time).toISOString(), upstreamContact: "unconfirmed",
     };
     if (event.upstreamStatus !== undefined) {
@@ -262,7 +265,8 @@ function includeLiveAttempts(attempts, jobs, window, filters) {
       || (filters.threadId && !matchesId(attempt.threadId, filters.threadId))) continue;
     attempts.set(attempt.attemptId, { attemptId: attempt.attemptId, requestId: attempt.requestId, threadId: attempt.threadId,
       jobId: attempt.jobId, conversationId: attempt.conversationId, savedRevision: attempt.savedRevision,
-      kind: attempt.kind, upstreamStatus: attempt.upstreamStatus, startedAt: new Date(attempt.startedAt).toISOString(),
+      kind: attempt.kind, stage: STAGES.includes(attempt.stage) ? attempt.stage : undefined,
+      upstreamStatus: attempt.upstreamStatus, startedAt: new Date(attempt.startedAt).toISOString(),
       upstreamContact: attempt.upstreamStatus === undefined ? "unconfirmed" : "responded",
       status: job.status, reason: job.errorDetails,
       finishedAt: job.status === "running" ? undefined : new Date(job.updatedAt).toISOString(),
@@ -306,8 +310,9 @@ function createDiagnostics({ cidr, logFile, attemptLogFile, getAttemptWriteFailu
         // A saved answer advances the revision, so previews only attach to the still-pending saved prompt.
         const retainedOutputs = history.at(-1)?.role === "user"
           ? retainedJobs.slice(-5).map((job) => jobPreview(job, now)) : [];
-        return reply(200, { summary, messages: history.slice(start, end).map(({ role, content, thinking, model, backend, images, documentIds }) => ({
+        return reply(200, { summary, messages: history.slice(start, end).map(({ role, content, thinking, model, backend, images, documentIds, documentAnalysis }) => ({
           role, content, thinking, model, backend, imageCount: images?.length || 0, documentCount: documentIds?.length || 0,
+          ...(isValidDocumentAnalysisProgress(documentAnalysis) && { documentAnalysis }),
         })), nextBefore: start || null, retainedOutputs, retainedOutputsLimited: retainedOutputs.length > 0 && retainedJobs.length > 5 });
       }
 

@@ -107,9 +107,9 @@ test("model switching keeps context clear, attributable, and accessible", () => 
   assert.match(html, /id="modelMeta" class="model-meta" aria-live="polite" aria-atomic="true"/);
   assert.match(app, /Previous messages in this chat will be included as context\./);
   assert.match(app, /This model can't continue this chat\./);
-  assert.match(app, /state\.history\.push\(\{ role: "assistant", content: reply, thinking, model, backend: state\.activeInference\.backend \}\)/);
+  assert.match(app, /state\.history\.push\(\{ role: "assistant", content: reply, thinking, model, backend: state\.activeInference\.backend/);
   assert.match(app, /messages: documentContext\.mode === "none"[\s\S]*?buildDocumentMessages\(/);
-  assert.match(documentContext, /const selectedPages = selectDocumentPages/);
+  assert.match(documentContext, /selectDocumentPages\(\{/);
   assert.doesNotMatch(app, /createMessage\("assistant", message, "preflight check"\)/);
 });
 

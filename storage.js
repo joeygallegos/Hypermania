@@ -20,6 +20,10 @@ const MAX_CONVERSATION_CHARS = 2 * 1024 * 1024 * 1024;
 const ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 const REQUEST_ID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const ANSWER_RECEIPT_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
+const MAX_ANALYSIS_RESULT_BYTES = 512 * 1024;
+const MAX_ANALYSIS_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_ANALYSIS_CACHE_ENTRIES = 128;
+function validAnalysisKey(value) { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
 
 class StorageError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -54,7 +58,7 @@ function openStorage(filename) {
     db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;");
     check(db.prepare("PRAGMA quick_check").get().quick_check === "ok", "Storage integrity check failed.", 503);
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    check(version === 0 || version === 1 || version === 2, "Unsupported storage version.", 503);
+    check([0, 1, 2, 3].includes(version), "Unsupported storage version.", 503);
     if (version === 0) check(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get(),
       "This file belongs to another database; it was not changed.", 503);
     db.exec(`BEGIN IMMEDIATE;
@@ -71,7 +75,11 @@ function openStorage(filename) {
       CREATE TABLE IF NOT EXISTS answer_receipts (request_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
         revision INTEGER NOT NULL, committed_at INTEGER NOT NULL, PRIMARY KEY(request_id,conversation_id,revision));
       CREATE INDEX IF NOT EXISTS answer_receipts_by_date ON answer_receipts(committed_at);
-      PRAGMA user_version=2; COMMIT;`);
+      CREATE TABLE IF NOT EXISTS document_analysis_batches (conversation_id TEXT NOT NULL,
+        cache_key TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(conversation_id,cache_key), FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE);
+      CREATE INDEX IF NOT EXISTS document_analysis_by_date ON document_analysis_batches(conversation_id,created_at);
+      PRAGMA user_version=3; COMMIT;`);
     // DELETE journaling keeps the stopped-service backup procedure simple and
     // avoids WAL files being omitted by an operator copying a live database.
     fs.chmodSync(filename, 0o600);
@@ -137,6 +145,59 @@ function openStorage(filename) {
     check(matches.length < 2, "More than one saved chat has this thread ID. Use conversationId.", 409);
     check(matches.length === 1, "This chat no longer exists.", 404);
     return getConversation(matches[0].id);
+  }
+  function documentAnalysisConversation(id, revision) {
+    check(validRevision(revision) && revision > 0);
+    const record = getConversation(id);
+    check(record.summary.revision === revision, "The saved conversation changed. Reload before analyzing its documents.", 409);
+    return record;
+  }
+  function documentAnalysisImage(id, blobId, expectedLength) {
+    check(validId(id) && validId(blobId) && Number.isSafeInteger(expectedLength)
+      && expectedLength > 0 && expectedLength <= MAX_BLOB_CHARS);
+    // Resolve only currently referenced PDF pages, never arbitrary uploaded or direct-chat image blobs.
+    const record = getConversation(id);
+    check(record.documents.some((document) => document.pages.some((page) => page.image === blobId))
+      && record.blobLengths[blobId] === expectedLength, "Document page image is unavailable.", 404);
+    const parts = db.prepare(`SELECT part,content FROM blobs WHERE owner=? AND id=? AND EXISTS
+      (SELECT 1 FROM blob_refs WHERE owner=? AND id=?) ORDER BY part`).all(id, blobId, id, blobId);
+    check(parts.length && parts.every((part, index) => part.part === index
+      && (index === parts.length - 1 || part.content.length === CHUNK_CHARS))
+      && parts.reduce((length, part) => length + part.content.length, 0) === expectedLength,
+      "Document page image is incomplete.", 409);
+    return parts.map((part) => part.content).join("");
+  }
+  function getDocumentAnalysisBatch(id, cacheKey) {
+    check(validId(id) && validAnalysisKey(cacheKey));
+    const row = db.prepare("SELECT result FROM document_analysis_batches WHERE conversation_id=? AND cache_key=?").get(id, cacheKey);
+    return row ? JSON.parse(row.result) : null;
+  }
+  function saveDocumentAnalysisBatch(id, cacheKey, result) {
+    check(validId(id) && validAnalysisKey(cacheKey) && result && typeof result === "object" && !Array.isArray(result));
+    let encoded;
+    try { encoded = JSON.stringify(result); } catch { throw new StorageError(400, "Invalid document analysis result."); }
+    check(typeof encoded === "string" && Buffer.byteLength(encoded) <= MAX_ANALYSIS_RESULT_BYTES,
+      "Document analysis result is too large.", 413);
+    // A completed batch is immutable for the same content/query digest. Concurrent retries share its first commit.
+    return transaction(() => {
+      check(db.prepare("SELECT 1 FROM conversations WHERE id=?").get(id), "This chat no longer exists.", 404);
+      const previous = getDocumentAnalysisBatch(id, cacheKey);
+      if (previous !== null) return previous;
+      db.prepare("INSERT INTO document_analysis_batches VALUES (?,?,?,?)").run(id, cacheKey, encoded, Date.now());
+      // Bound persisted derived context without touching original documents. Remove oldest results first.
+      const entries = db.prepare(`SELECT cache_key,length(CAST(result AS BLOB)) AS size
+        FROM document_analysis_batches WHERE conversation_id=? AND cache_key<>? ORDER BY created_at,cache_key`).all(id, cacheKey);
+      let bytes = Buffer.byteLength(encoded) + entries.reduce((total, entry) => total + entry.size, 0);
+      let count = entries.length + 1;
+      const remove = db.prepare("DELETE FROM document_analysis_batches WHERE conversation_id=? AND cache_key=?");
+      for (const entry of entries) {
+        if (bytes <= MAX_ANALYSIS_CACHE_BYTES && count <= MAX_ANALYSIS_CACHE_ENTRIES) break;
+        remove.run(id, entry.cache_key);
+        bytes -= entry.size;
+        count--;
+      }
+      return JSON.parse(encoded);
+    });
   }
   function getAnswerReceipts(attempts) {
     const receipt = db.prepare("SELECT revision FROM answer_receipts WHERE request_id=? AND conversation_id=? ORDER BY revision DESC LIMIT 1");
@@ -270,6 +331,7 @@ function openStorage(filename) {
   cleanupTimer.unref();
   return { close: () => { clearInterval(cleanupTimer); db.close(); }, settings, saveSettings, getConversation,
     getConversationByThread, getAnswerReceipts, saveConversation,
+    documentAnalysisConversation, documentAnalysisImage, getDocumentAnalysisBatch, saveDocumentAnalysisBatch,
     deleteConversation, putChunk, cleanup, checkImport, importPrompt,
     list: () => db.prepare("SELECT summary FROM conversations ORDER BY json_extract(summary,'$.updatedAt') DESC").all().map((row) => JSON.parse(row.summary)),
     getChunk(owner, id, part) {

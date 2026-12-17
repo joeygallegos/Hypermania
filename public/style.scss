@@ -1963,3 +1963,37 @@ button.secondary {
   summary { cursor: pointer; }
   pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.84rem; }
 }
+
+.document-source-list {
+  margin-top: .75rem;
+  border-top: 1px solid var(--border);
+  padding-top: .5rem;
+  summary { cursor: pointer; color: var(--muted); }
+  .document-source-button { display: block; max-width: 100%; margin-top: .4rem; text-align: left; overflow-wrap: anywhere; }
+}
+.document-coverage { margin: .65rem 0 0; color: var(--muted); font-size: .8rem; }
+.document-citation {
+  display: inline-block;
+  padding: .1rem .35rem;
+  border: 1px solid var(--border);
+  border-radius: .35rem;
+  background: var(--panel-strong);
+  color: var(--accent-3);
+  font-size: .8em;
+  cursor: pointer;
+}
+.document-source-dialog {
+  width: min(780px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: .8rem;
+  padding: 1rem;
+  &::backdrop { background: rgba(0, 0, 0, .7); }
+  .document-source-head, .document-source-nav { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+  h2 { font-size: 1.05rem; overflow-wrap: anywhere; }
+  img { display: block; max-width: 100%; height: auto; margin: .8rem auto; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
+}

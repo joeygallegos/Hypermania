@@ -39,6 +39,20 @@
       </div>
     </dialog>
 
+    <dialog id="documentSourceDialog" class="document-source-dialog" aria-labelledby="documentSourceTitle">
+      <div class="document-source-head">
+        <h2 id="documentSourceTitle">Document source</h2>
+        <button id="closeDocumentSource" class="secondary" type="button">Close</button>
+      </div>
+      <div class="document-source-nav">
+        <button id="documentSourcePrevious" class="secondary" type="button">Previous</button>
+        <span id="documentSourcePage" aria-live="polite"></span>
+        <button id="documentSourceNext" class="secondary" type="button">Next</button>
+      </div>
+      <img id="documentSourceImage" alt="Rendered PDF page" hidden>
+      <details open><summary>Extracted page text</summary><pre id="documentSourceText"></pre></details>
+    </dialog>
+
     <dialog id="historyDialog" aria-labelledby="chatHistoryTitle"></dialog>
     <section class="chat-workspace">
       <aside class="panel chat-history" aria-labelledby="chatHistoryTitle">

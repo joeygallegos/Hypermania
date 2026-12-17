@@ -8,9 +8,19 @@
     root.hypermaniaChatHistory = helpers;
   }
 }(typeof globalThis === "object" ? globalThis : this, () => {
-  const HISTORY_MESSAGE_KEYS = new Set(["role", "content", "images", "thinking", "model", "backend", "documentIds"]);
+  const HISTORY_MESSAGE_KEYS = new Set(["role", "content", "images", "thinking", "model", "backend", "documentIds", "documentAnalysis"]);
   const MAX_DOCUMENTS_PER_MESSAGE = 16;
   const MAX_DOCUMENT_ID_CHARS = 128;
+
+  function isValidDocumentAnalysisProgress(value) {
+    const fields = ["totalBatches", "completedBatches", "failedBatches", "totalDocuments", "completedDocuments", "sourcePages", "processedPages"];
+    return value && typeof value === "object" && !Array.isArray(value)
+      && ["extracting", "aggregating", "complete", "partial"].includes(value.phase)
+      && Object.keys(value).every((key) => key === "phase" || fields.includes(key))
+      && fields.every((key) => Number.isSafeInteger(value[key]) && value[key] >= 0)
+      && value.completedBatches + value.failedBatches <= value.totalBatches
+      && value.completedDocuments <= value.totalDocuments && value.processedPages <= value.sourcePages;
+  }
 
   function isValidHistoryMessage(message) {
     // Saved data is untrusted input: browser extensions, older app versions, or
@@ -26,6 +36,8 @@
       || message.documentIds.some((id) => typeof id !== "string" || !id.trim()
         || id !== id.trim() || id.length > MAX_DOCUMENT_ID_CHARS))) return false;
     if (message.thinking !== undefined && (message.role !== "assistant" || typeof message.thinking !== "string")) return false;
+    if (message.documentAnalysis !== undefined && (message.role !== "assistant" || !isValidDocumentAnalysisProgress(message.documentAnalysis)
+      || !["complete", "partial"].includes(message.documentAnalysis.phase))) return false;
     // Provenance is optional for older chats and valid only on model responses.
     if (message.backend !== undefined && (message.role !== "assistant" || !["ollama", "llama.cpp"].includes(message.backend))) return false;
     return message.model === undefined
@@ -80,6 +92,7 @@
     historyHasImages,
     isValidConversationSummary,
     isValidHistoryMessage,
+    isValidDocumentAnalysisProgress,
     toOllamaMessages,
   };
 }));

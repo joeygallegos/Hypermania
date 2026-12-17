@@ -2088,4 +2088,71 @@ button.secondary {
   font-size: 0.84rem;
 }
 
-/*# sourceMappingURL=style.css.map */
+.document-source-list {
+  margin-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+.document-source-list summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.document-source-list .document-source-button {
+  display: block;
+  max-width: 100%;
+  margin-top: 0.4rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.document-coverage {
+  margin: 0.65rem 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.document-citation {
+  display: inline-block;
+  padding: 0.1rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 0.35rem;
+  background: var(--panel-strong);
+  color: var(--accent-3);
+  font-size: 0.8em;
+  cursor: pointer;
+}
+
+.document-source-dialog {
+  width: min(780px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  padding: 1rem;
+}
+.document-source-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.7);
+}
+.document-source-dialog .document-source-head, .document-source-dialog .document-source-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.document-source-dialog h2 {
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+.document-source-dialog img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0.8rem auto;
+}
+.document-source-dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.8rem;
+}
