@@ -45,6 +45,16 @@ test("server preferences load before use and preserve custom and intentionally b
   assert.equal(first.getSystemInstruction(), "");
 });
 
+test("PDF extraction model preferences are shared, backend-specific and independent of chat models",async(t)=>{
+  const f=setup(t);
+  const first=f.page().preferences;await first.ready;
+  assert.equal(first.getPdfModel(),"");assert.equal(first.getPdfModel("llama.cpp"),"");
+  await first.setModel("chat");await first.setPdfModel("small");await first.setPdfModel("cpp-extractor","llama.cpp");
+  const second=f.page().preferences;await second.ready;
+  assert.equal(second.getModel(),"chat");assert.equal(second.getPdfModel(),"small");assert.equal(second.getPdfModel("llama.cpp"),"cpp-extractor");
+  assert.equal(await second.setPdfModel(""),true);await first.reload();assert.equal(first.getPdfModel(),"");
+});
+
 test("Keep working remembers both choices across pages and failed saves remain visibly unsaved", async (t) => {
   const f = setup(t);
   const { preferences, events } = f.page();

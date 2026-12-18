@@ -38,6 +38,26 @@ test("concurrent reservation retries share discovery and retain the config captu
   await assert.rejects(f.registry.create("new", "model", 1), /settings changed/);
 });
 
+test("separate PDF model is pinned at turn creation, resolved lazily, and cannot silently fall back",async(t)=>{
+  let selected="small";
+  const requests=[];
+  const config={revision:1,value:{backend:"ollama",ollamaBase:"http://original.local",llamaCppBase:"http://cpp.local"}};
+  t.mock.method(globalThis,"fetch",async(url,options)=>{
+    if(url.pathname==="/api/tags")return new Response(JSON.stringify({models:[{name:"chat"},{name:"small"}]}));
+    const {model}=JSON.parse(options.body);requests.push(model);
+    return new Response(JSON.stringify({capabilities:["completion"],model_info:{"general.architecture":"test","test.context_length":model==="small"?4096:65536}}));
+  });
+  const registry=createInferenceTurns({configuration:()=>config,isActive:()=>false,getPdfModel:()=>selected});
+  const main=await registry.create("first","chat");assert.deepEqual(requests,["chat"]);
+  selected="missing";
+  const extracted=await registry.getDocument("first");assert.equal(extracted.model,"small");assert.equal(extracted.contextLimit,4096);
+  assert.equal(main.model,"chat");assert.equal(main.contextLimit,65536);
+  assert.deepEqual(requests,["chat","small"]);
+  assert.equal(await registry.getDocument("first"),extracted);
+  await registry.create("second","chat");await assert.rejects(registry.getDocument("second"),/PDF extraction model is unavailable/);
+  selected="";const fallback=await registry.create("third","chat");assert.equal(await registry.getDocument("third"),fallback);
+});
+
 test("active turns survive retention, finish refreshes expiry, and release supports repeated sequential sends", async (t) => {
   const f = fixture(t);
   await f.registry.create("active", "model");

@@ -16,6 +16,7 @@ test("retained document job validates saved revision, extracts all batches and e
   const filename=path.join(directory,"test.sqlite");
   const id=randomUUID();const turn=randomUUID();const job=randomUUID();
   const store=openStorage(filename);
+  store.saveSettings("preferences",{revision:0,mutationId:randomUUID(),value:{pdfModel:"extractor"}});
   const documents=[{id:"d1",name:"Test PDF",pages:[{number:1,text:"Exact source fact",image:"",textTruncated:false}]}];
   const history=[{role:"user",content:"Review every page",documentIds:["d1"]}];
   const saved={mutationId:randomUUID(),revision:0,schemaVersion:2,summary:{id,threadId:id,title:"Test",model:"mock",revision:0,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString()},history,documents,blobLengths:{}};
@@ -29,7 +30,7 @@ test("retained document job validates saved revision, extracts all batches and e
   store.close();
   const calls=[];
   const mock=http.createServer(async(req,res)=>{
-    if(req.url==="/api/tags"){res.end(JSON.stringify({models:[{name:"mock"}]}));return;}
+    if(req.url==="/api/tags"){res.end(JSON.stringify({models:[{name:"mock"},{name:"extractor"}]}));return;}
     if(req.url==="/api/show"){res.end(JSON.stringify({capabilities:["completion","thinking"],model_info:{"general.architecture":"mock","mock.context_length":8192}}));return;}
     const chunks=[];for await(const chunk of req)chunks.push(chunk);
     const body=JSON.parse(Buffer.concat(chunks));calls.push(body);
@@ -56,8 +57,8 @@ test("retained document job validates saved revision, extracts all batches and e
   assert.equal(result.documentProgress.processedPages,1);
   assert.match(result.data,/Final answer/);assert.doesNotMatch(result.data,/verified/);
   assert.equal(calls.length,2);assert.equal(calls.every(call=>call.documentAnalysis===undefined),true);
-  assert.equal(calls[0].options.num_ctx,8192);assert.equal(calls[0].think,false);
-  assert.equal(calls[1].options.num_ctx,65536);assert.equal(calls[1].think,true);
+  assert.equal(calls[0].model,"extractor");assert.equal(calls[0].options.num_ctx,8192);assert.equal(calls[0].think,false);
+  assert.equal(calls[1].model,"mock");assert.equal(calls[1].options.num_ctx,65536);assert.equal(calls[1].think,true);
   const attempts=await (await fetch(base+"/api/chat/attempts?hours=1",{headers:{"X-Hypermania-Diagnostics":"1"}})).json();
   assert.equal(attempts.attempts.length,2);assert.notEqual(attempts.attempts[0].attemptId,attempts.attempts[1].attemptId);
   const inventoryJob=randomUUID();
@@ -81,5 +82,6 @@ test("retained document job validates saved revision, extracts all batches and e
   for(let i=0;i<100;i++){result=await (await fetch(base+`/api/chat/jobs/${partialJob}`)).json();if(result.status!=="running")break;await new Promise(resolve=>setTimeout(resolve,30));}
   assert.equal(result.status,"complete");assert.equal(result.documentProgress.phase,"partial");
   assert.equal(result.documentProgress.processedPages,1);assert.equal(calls.length,5,"partial analysis dispatches only final synthesis");
+  assert.deepEqual(calls.map(call=>call.model),["extractor","mock","extractor","extractor","mock"]);
   assert.match(calls.at(-1).messages.at(-1).content,/"omissions":\[\{"documentId":"d2"/);
 });

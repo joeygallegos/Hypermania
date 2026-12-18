@@ -111,6 +111,23 @@ test("partial PDF analysis is only offered explicitly for a recoverable extracti
   h.context.clearError();assert.equal(partial.hidden,true);
 });
 
+test("PDF model selector lists discovered models with sizes and preserves unavailable saved choices",async()=>{
+  const select=new Element("select");
+  let saved="missing";
+  let savedBackend;
+  const context=vm.createContext({
+    el:()=>select,document:{createElement:tag=>new Element(tag)},
+    pdfModels:[{name:"small",size:9000000000},{name:"large",size:18000000000}],pdfBackend:"ollama",
+    preferences:{getPdfModel:()=>saved,setPdfModel:async(model,backend)=>{saved=model;savedBackend=backend;return true;}},setNotice(){},
+  });
+  vm.runInContext(settings.slice(settings.indexOf("function renderPdfModelOptions("),settings.indexOf("async function loadModels(")),context);
+  context.renderPdfModelOptions();
+  assert.deepEqual(select.children.map(option=>option.textContent),["Use chat model","small (9.0 GB)","large (18.0 GB)","missing (unavailable)"]);
+  assert.equal(select.value,"missing");assert.equal(select.children.at(-1).disabled,true);
+  select.value="small";await context.savePdfModel();assert.equal(saved,"small");assert.equal(savedBackend,"ollama");
+  select.value="";await context.savePdfModel();assert.equal(saved,"");
+});
+
 test("error recovery actions stay outside the scrollable diagnostic explanation", () => {
   const h = errors();
   h.state.modelReady = true;

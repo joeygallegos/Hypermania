@@ -154,6 +154,7 @@ function createStorageApi({ readBody, log, traceContext, conversationProgress, f
     }
   }
   handleStorage.inferenceConfig = inferenceConfig;
+  handleStorage.pdfExtractionModel = (backend) => requireStore().settings("preferences").value[backend === "llama.cpp" ? "llamaCppPdfModel" : "pdfModel"] || "";
   handleStorage.diagnosticConversation = ({ conversationId, threadId }) => conversationId
     ? requireStore().getConversation(conversationId) : requireStore().getConversationByThread(threadId);
   handleStorage.answerReceipts = (attempts) => requireStore().getAnswerReceipts(attempts);

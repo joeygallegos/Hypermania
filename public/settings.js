@@ -4,6 +4,8 @@ const el = (id) => document.getElementById(id);
 const preferences = window.hypermaniaPreferences;
 let activeModel = "";
 let activeModelInfo = null;
+let pdfModels = [];
+let pdfBackend = "";
 
 function setNotice(text, isError = false) {
   const notice = el("settingsNotice");
@@ -81,10 +83,44 @@ async function fetchModelInfo(model) {
 
 let modelLoadVersion = 0;
 
+function renderPdfModelOptions() {
+  const select = el("pdfExtractionModel");
+  const saved = preferences.getPdfModel(pdfBackend);
+  select.replaceChildren();
+  const options = [{name:"", label:"Use chat model"}, ...pdfModels.map(model=>({name:model.name,
+    label: Number.isFinite(model.size) && model.size > 0 ? `${model.name} (${(model.size/1e9).toFixed(1)} GB)` : model.name}))];
+  // Keep an unavailable stored selection visible so a refreshed model list
+  // never silently replaces a user's explicitly configured extraction model.
+  if (saved && !options.some(model=>model.name===saved)) options.push({name:saved,label:`${saved} (unavailable)`,unavailable:true});
+  for (const model of options) {
+    const option = document.createElement("option");
+    option.value = model.name;
+    option.textContent = model.label;
+    option.disabled = model.unavailable === true;
+    select.appendChild(option);
+  }
+  select.value = saved;
+  select.disabled = !pdfBackend;
+}
+
+async function savePdfModel() {
+  const select = el("pdfExtractionModel");
+  const backend = pdfBackend;
+  const model = select.value;
+  if (!backend || (model && !pdfModels.some(item=>item.name===model))) return;
+  select.disabled = true;
+  const saved = await preferences.setPdfModel(model,backend);
+  if (backend !== pdfBackend) return;
+  renderPdfModelOptions();
+  if (saved) setNotice("PDF extraction model saved. It applies to new requests.");
+}
+
 async function loadModels() {
   const version = ++modelLoadVersion;
   activeModel = "";
   activeModelInfo = { capabilities: [], capabilitiesKnown: false };
+  pdfBackend = "";
+  el("pdfExtractionModel").disabled = true;
   el("activeModel").textContent = "Loading models…";
   renderThinkOptions();
   setNotice("Refreshing models…");
@@ -102,6 +138,9 @@ async function loadModels() {
     if (info?.revision !== undefined && info.revision !== data.revision) throw new Error("Connection settings changed. Reload connection and refresh models.");
     activeModel = selectedModel;
     activeModelInfo = info;
+    pdfBackend = data.backend;
+    pdfModels = (data.models || []).filter(model=>typeof model.name==="string" && model.name.trim());
+    renderPdfModelOptions();
     const capability = activeModel ? (supportsVision(activeModelInfo, activeModel) ? "vision" : "text") : "no installed models";
     el("activeModel").textContent = activeModel ? `${data.backend === "llama.cpp" ? "llama.cpp" : "Ollama"} · ${activeModel} · ${capability}` : "No model selected";
     renderThinkOptions();
@@ -111,6 +150,8 @@ async function loadModels() {
     if (version !== modelLoadVersion) return;
     activeModel = "";
     activeModelInfo = { capabilitiesKnown: false, capabilities: [] };
+    pdfBackend = "";
+    el("pdfExtractionModel").disabled = true;
     el("activeModel").textContent = "Could not load models";
     renderThinkOptions();
     setNotice(`Could not load models: ${error.message}`, true);
@@ -253,6 +294,7 @@ window.addEventListener("beforeunload", (event) => {
 });
 el("thinkMode").addEventListener("change", () => preferences.setThinkMode(el("thinkMode").value));
 el("contextSize").addEventListener("change", () => preferences.setContextSize(el("contextSize").value));
+el("pdfExtractionModel").addEventListener("change", savePdfModel);
 el("refreshModels").addEventListener("click", loadModels);
 el("saveOllamaBase").addEventListener("click", saveOllamaConfig);
 el("reloadInferenceConfig").addEventListener("click", async () => {
@@ -266,6 +308,7 @@ el("reloadPreferences").addEventListener("click", async () => {
   el("systemInstruction").value = preferences.getSystemInstruction();
   el("contextSize").value = preferences.getContextSize();
   renderThinkOptions();
+  if (pdfBackend) renderPdfModelOptions();
   renderInstructionSaveState();
   setNotice("Shared preferences reloaded.");
 });

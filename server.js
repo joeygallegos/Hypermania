@@ -880,19 +880,23 @@ async function runChatJob(job, body)
       : requestOllama;
     let payload;
     if (job.documentRecord) {
+      // Inventory-only questions finish locally. Resolve the separate model
+      // only for extraction, preserving job.inference for the final answer.
+      let extractionInference=job.inference;
       // Keep the slot until final synthesis has released its upstream stream.
       // A queued Stop aborts the wait as well as an active extraction.
       releaseDocumentSlot=await acquireDocumentSlot({record:job.documentRecord,inference:job.inference,signal:controller.signal,
         onQueued:()=>{job.documentActivity={queued:true};}});
       payload = await analyzeDocuments({record:job.documentRecord,payload:JSON.parse(body.toString("utf8")),inference:job.inference,
         storage:handleStorage,signal:controller.signal,calculateEvidence:calculateDocumentEvidence,renderCalculation:renderCalculationReport,
+        resolveExtractionInference:async()=>{extractionInference=await inferenceTurns.getDocument(job.turnId);return extractionInference;},
         mode:job.documentMode,progress:(value,activity)=>{job.documentProgress=value;job.documentActivity=activity;},
         onBatchFailure:(reason,activity)=>appendLogSafely({source:"chat_job",event:"document_batch_failed",requestId:job.requestId,threadId:job.threadId,jobId:job.id,reason,...activity}),
         request:async (input,stage,batchSignal=controller.signal)=>{
           const batchAttempt = attempt ? {...attempt,stage} : undefined;
           if (batchAttempt) job.diagnosticAttempt=batchAttempt;
           try {
-            const response = await inferenceBackend.requestChat(job.inference,input,batchSignal,batchAttempt
+            const response = await inferenceBackend.requestChat(extractionInference,input,batchSignal,batchAttempt
               ? (target, upstreamBody, signal, base)=>requestTrackedOllama(target,upstreamBody,signal,base,batchAttempt) : requestOllama);
             return {response,finish:(status,reason)=>finishOllamaAttempt(batchAttempt,status,reason)};
           } catch(error) { await finishOllamaAttempt(batchAttempt,controller.signal.aborted?"canceled":"failed",controller.signal.aborted?undefined:batchSignal.aborted?"extraction_timeout":"transport_error"); throw error; }
@@ -1234,6 +1238,10 @@ const handleStorage = createStorageApi({
 });
 const inferenceTurns = require("./inference-turns").createInferenceTurns({
   configuration: getInferenceConfiguration,
+  getPdfModel: (backend) => {
+    try { return handleStorage.pdfExtractionModel(backend); }
+    catch { return ""; } // Document jobs require storage; ordinary chat can still run without it.
+  },
   isActive: (id) => [...chatJobs.values()].some((job) => job.turnId === id && job.status === "running"),
 });
 const diagnostics = createDiagnostics({ cidr: process.env.HYPERMANIA_DIAGNOSTICS_CIDR, logFile: LOG_FILE,

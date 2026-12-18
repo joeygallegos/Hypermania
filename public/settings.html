@@ -54,6 +54,14 @@
             <button id="refreshModels" type="button" class="secondary">Refresh models</button>
           </div>
 
+          <div class="setting-block">
+            <label for="pdfExtractionModel">PDF extraction model</label>
+            <select id="pdfExtractionModel" aria-describedby="pdfExtractionHint" disabled>
+              <option value="">Use chat model</option>
+            </select>
+            <div id="pdfExtractionHint" class="hint">Choose a smaller available model to extract PDF evidence. The chat model produces the final answer. Scanned PDFs require vision support.</div>
+          </div>
+
           <h3>Response preferences</h3>
           <p class="hint">Saved chats, prompts, and preferences are shared by everyone using this server.</p>
           <p><button id="reloadPreferences" type="button" class="secondary">Reload preferences</button></p>

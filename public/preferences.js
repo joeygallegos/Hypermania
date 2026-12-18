@@ -1,6 +1,6 @@
 (() => {
   const defaults = {
-    model: "", llamaCppModel: "", thinkMode: "auto", contextSize: "8192", keepWorking: "true",
+    model: "", llamaCppModel: "", pdfModel: "", llamaCppPdfModel: "", thinkMode: "auto", contextSize: "8192", keepWorking: "true",
     systemInstruction: "Always respond in English unless the user asks for another language.",
   };
   let values = { ...defaults };
@@ -59,6 +59,8 @@
   // imports and older callers. llama.cpp never borrows or overwrites that value.
   preferences.getModel = (backend = "ollama") => values[backend === "llama.cpp" ? "llamaCppModel" : "model"];
   preferences.setModel = (value, backend = "ollama") => write(backend === "llama.cpp" ? "llamaCppModel" : "model", value);
+  preferences.getPdfModel = (backend = "ollama") => values[backend === "llama.cpp" ? "llamaCppPdfModel" : "pdfModel"];
+  preferences.setPdfModel = (value, backend = "ollama") => write(backend === "llama.cpp" ? "llamaCppPdfModel" : "pdfModel", value);
   preferences.ready = preferences.reload();
   window.hypermaniaPreferences = preferences;
 })();

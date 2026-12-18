@@ -8,7 +8,7 @@ const { isValidPromptCollection } = require("./public/prompt-library");
 const { normalizeConfig } = require("./inference-config");
 
 const DEFAULT_PREFERENCES = {
-  model: "", llamaCppModel: "", thinkMode: "auto", contextSize: "8192",
+  model: "", llamaCppModel: "", pdfModel: "", llamaCppPdfModel: "", thinkMode: "auto", contextSize: "8192",
   systemInstruction: "Always respond in English unless the user asks for another language.", keepWorking: "true",
 };
 const CHUNK_CHARS = 4 * 1024 * 1024;
@@ -41,7 +41,7 @@ function validPreferences(values) {
   return values && typeof values === "object" && !Array.isArray(values)
     && Object.keys(values).every((key) => Object.hasOwn(DEFAULT_PREFERENCES, key))
     && Object.entries(values).every(([key, value]) => typeof value === "string" && (
-      key === "model" || key === "llamaCppModel" ? value.length <= 255
+      ["model", "llamaCppModel", "pdfModel", "llamaCppPdfModel"].includes(key) ? value.length <= 255
         : key === "systemInstruction" ? value.length <= 4000
           : key === "thinkMode" ? ["auto", "off", "on", "low", "medium", "high"].includes(value)
             : key === "contextSize" ? ["4096", "8192", "16384", "32768", "65536"].includes(value)
