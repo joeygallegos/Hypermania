@@ -4,6 +4,7 @@ const path = require("node:path");
 const { BlockList, isIP } = require("node:net");
 const { StorageError } = require("./storage");
 const { isValidDocumentAnalysisProgress } = require("./public/chat-history");
+const { DOCUMENT_FAILURES } = require("./document-analysis");
 
 const ROUTES = ["/api/logs", "/api/chat/logs", "/api/chat/attempts"];
 const MAX_LOG_BYTES = 8 * 1024 * 1024;
@@ -17,13 +18,13 @@ const OUTCOMES = ["started", "completed", "failed", "skipped"];
 const JOB_STATES = ["running", "complete", "failed", "canceled"];
 const FAILURES = ["invalid_json", "invalid_payload", "capacity", "transport_error", "generation_timeout",
   "inference_config_unavailable", "upstream_http_error", "upstream_stream_error", "upstream_empty_response",
-  "invalid_inference_input", "response_limit"];
+  "invalid_inference_input", "response_limit", ...DOCUMENT_FAILURES];
 const EVENTS = {
   client: ["chat_stage", "send_start", "send_error", "send_stopped", "stream_started", "stream_thinking_seen",
     "stream_answer_seen", "generation_idle", "ollama_ping_failed", "polish_start", "polish_complete",
     "fallback_response", "stream_without_final_answer", "conversation_save_error"],
   pdf: ["render_started", "rendered", "render_failed"],
-  chat_job: ["started", "finished", "rejected"],
+  chat_job: ["started", "finished", "rejected", "document_batch_failed"],
   upstream_attempt: ["dispatch", "response", "finished"],
   proxy: ["request_start", "request_failed", "response_empty_body", "request_end"],
   server: ["request_failed"],
@@ -33,7 +34,8 @@ const NUMBER_FIELDS = ["status", "upstreamStatus", "bytes", "chars", "promptChar
   "contentChars", "idleSeconds", "failures", "attachmentIndex", "attachmentCount", "imageCount", "documentCount",
   "pages", "inputBytes", "outputBytes", "textPages", "textChars", "totalDurationNs", "loadDurationNs",
   "promptEvalCount", "promptEvalCachedCount", "promptEvalDurationNs", "evalCount", "evalDurationNs",
-  "availableDocuments", "sourcePages", "processedPages", "totalBatches", "completedBatches", "failedBatches", "totalDocuments", "completedDocuments"];
+  "availableDocuments", "sourcePages", "processedPages", "totalBatches", "completedBatches", "failedBatches", "totalDocuments", "completedDocuments",
+  "documentIndex", "batchIndex", "totalDocumentBatches"];
 
 function addressType(address) { return isIP(address) === 6 ? "ipv6" : "ipv4"; }
 
@@ -263,6 +265,9 @@ function includeLiveAttempts(attempts, jobs, window, filters) {
     if (!attempt?.attemptId || attempt.startedAt < window.since || attempt.startedAt > window.until
       || (filters.requestId && !matchesId(attempt.requestId, filters.requestId))
       || (filters.threadId && !matchesId(attempt.threadId, filters.threadId))) continue;
+    // An extraction pass can finish while its parent PDF job is still running.
+    // Preserve the pass's actual terminal result and validation failure reason.
+    if (attempt.stage && attempts.get(attempt.attemptId)?.finishedAt) continue;
     attempts.set(attempt.attemptId, { attemptId: attempt.attemptId, requestId: attempt.requestId, threadId: attempt.threadId,
       jobId: attempt.jobId, conversationId: attempt.conversationId, savedRevision: attempt.savedRevision,
       kind: attempt.kind, stage: STAGES.includes(attempt.stage) ? attempt.stage : undefined,

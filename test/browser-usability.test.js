@@ -95,6 +95,22 @@ test("retry always unlocks after an early exit and a stale click refreshes witho
   assert.equal(retry.disabled, false);
 });
 
+test("partial PDF analysis is only offered explicitly for a recoverable extraction failure", async () => {
+  const h = errors();
+  h.state.modelReady = true;
+  let partialRequests = 0;
+  h.context.runChat = async (recovered,cachedOnly) => {
+    assert.equal(recovered,undefined);assert.equal(cachedOnly,true);partialRequests++;
+  };
+  h.context.showError("PDF extraction failed", "Some evidence is available", {retry:true,canUsePartial:true});
+  const partial = h.nodes.errorBox.querySelector(".error-partial");
+  assert.equal(partial.hidden,false);
+  await partial.listeners.click();assert.equal(partialRequests,1);assert.equal(h.sends(),0);
+  h.context.showError("Other failure", "Retry", {retry:true});
+  assert.equal(partial.hidden,true);
+  h.context.clearError();assert.equal(partial.hidden,true);
+});
+
 test("error recovery actions stay outside the scrollable diagnostic explanation", () => {
   const h = errors();
   h.state.modelReady = true;

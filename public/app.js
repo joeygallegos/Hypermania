@@ -736,7 +736,16 @@ function ensureErrorControls() {
     }
   });
 
-  actions.append(retry, copy);
+  const partial = document.createElement("button");
+  partial.type = "button";
+  partial.className = "secondary error-partial";
+  partial.textContent = "Use available PDF evidence";
+  partial.hidden = true;
+  partial.addEventListener("click", async () => {
+    if (state.requestInProgress || state.storageLoading || state.modelReady === false) return;
+    await runChat(undefined, true);
+  });
+  actions.append(retry, partial, copy);
   // Actions stay directly below the headline. Only explanatory/diagnostic
   // content may scroll on small screens; recovery itself must stay reachable.
   const explanation = box.querySelector(".error-explanation");
@@ -782,6 +791,8 @@ function clearError() {
   actions.hidden = true;
   state.errorNeedsModelRefresh = false;
   state.errorRetry = false;
+  state.errorCanUsePartial = false;
+  actions.querySelector(".error-partial").hidden = true;
   actions.querySelector(".error-retry").disabled = false;
   actions.querySelector(".error-copy-reference").textContent = "Copy reference";
 }
@@ -792,14 +803,16 @@ function renderErrorRetry({ reference, actions }) {
   const canRetry = state.errorRetry && !state.errorNeedsModelRefresh && state.modelReady !== false;
   actions.hidden = !canRetry && reference.hidden;
   actions.querySelector(".error-retry").hidden = !canRetry;
+  actions.querySelector(".error-partial").hidden = !canRetry || !state.errorCanUsePartial;
 }
 
-function showError(message, hint = "", { referenceId = "", retry = false, needsModelRefresh = false, ollamaError = "", upstreamStatus } = {}) {
+function showError(message, hint = "", { referenceId = "", retry = false, needsModelRefresh = false, ollamaError = "", upstreamStatus, canUsePartial = false } = {}) {
   renderOllamaErrorDetails(ollamaError, upstreamStatus);
   const box = el("errorBox");
   const controls = ensureErrorControls();
   state.errorNeedsModelRefresh = needsModelRefresh;
   state.errorRetry = retry;
+  state.errorCanUsePartial = canUsePartial;
   el("errorMessage").textContent = message;
   el("errorHint").textContent = hint;
   controls.reference.hidden = !referenceId;
@@ -1170,7 +1183,7 @@ function appendDocumentCoverage(target, progress) {
   note.className = "document-coverage";
   note.textContent = progress.totalBatches === 0
     ? `Document inventory · ${progress.totalDocuments} PDFs, ${progress.sourcePages} pages available`
-    : `Document coverage · ${progress.completedDocuments}/${progress.totalDocuments} PDFs, ${progress.processedPages}/${progress.sourcePages} pages processed${progress.failedBatches ? ` · ${progress.failedBatches} failed batches` : ""}`;
+    : `Document coverage · ${progress.completedDocuments}/${progress.totalDocuments} PDFs, ${progress.processedPages}/${progress.sourcePages} pages processed${progress.failedBatches ? ` · ${progress.failedBatches} incomplete batches` : ""}`;
   target.appendChild(note);
 }
 
@@ -1539,6 +1552,24 @@ function appendThinkingPreview(preview, text) {
   }
 }
 
+function updateDocumentProgress(progress, activity) {
+  const session = state.generationSession;
+  if (!session) return;
+  const previous = session.documentProgress;
+  // Repeated polls do not prove the batch advanced. Failed batches do advance
+  // the work queue, even when the successful coverage counters stay at zero.
+  if (!previous || previous.phase !== progress.phase
+    || previous.completedBatches !== progress.completedBatches
+    || previous.failedBatches !== progress.failedBatches) {
+    session.documentProgressChangedAt = Date.now();
+  }
+  session.documentProgress = progress;
+  // Per-document progress is transient and must not change saved coverage.
+  const fields = ["documentIndex", "totalDocuments", "batchIndex", "totalDocumentBatches"];
+  session.documentActivity = activity && fields.every(key => Number.isSafeInteger(activity[key]) && activity[key] > 0)
+    && activity.documentIndex <= activity.totalDocuments && activity.batchIndex <= activity.totalDocumentBatches ? activity : undefined;
+}
+
 function renderGenerationStatus() {
   const session = state.generationSession;
   if (!session || session.reconnecting || state.stopRequested) return;
@@ -1547,11 +1578,21 @@ function renderGenerationStatus() {
   const backendLabel = state.activeInference?.backend === "llama.cpp" ? "llama.cpp" : "Ollama";
   if (state.generationPingFailures >= 2) {
     setBusy(true, `Cannot reach ${backendLabel} — no new model output for ${elapsed}`);
+  } else if (session.phase === "waiting" && session.documentQueued) {
+    setBusy(true, `Waiting for another PDF analysis to finish (${elapsed})`);
   } else if (session.phase === "waiting" && session.documentProgress?.phase === "extracting") {
     const progress = session.documentProgress;
-    setBusy(true, `Analyzing PDFs — ${progress.completedBatches}/${progress.totalBatches} batches, ${progress.completedDocuments}/${progress.totalDocuments} documents`);
+    const attempted = progress.completedBatches + progress.failedBatches;
+    const batchElapsed = formatGenerationElapsed(Math.floor((Date.now() - session.documentProgressChangedAt) / 1000));
+    const activity = session.documentActivity;
+    const document = activity ? `PDF ${activity.documentIndex}/${activity.totalDocuments}, batch ${activity.batchIndex}/${activity.totalDocumentBatches} — ` : "";
+    const cachedOnly = activity?.cachedOnly === true;
+    const failures = progress.failedBatches ? `, ${progress.completedBatches} complete, ${progress.failedBatches} ${cachedOnly ? "unavailable" : "failed"}` : "";
+    const stage = cachedOnly ? "Using available PDF evidence" : "Analyzing PDFs";
+    setBusy(true, `${stage} — ${document}${attempted}/${progress.totalBatches} batches ${cachedOnly ? "checked" : "attempted"}${failures}, ${progress.completedDocuments}/${progress.totalDocuments} documents complete (${batchElapsed} since last batch update)`);
   } else if (session.phase === "waiting" && session.documentProgress?.phase === "aggregating") {
-    setBusy(true, "Combining document evidence…");
+    const aggregationElapsed = formatGenerationElapsed(Math.floor((Date.now() - session.documentProgressChangedAt) / 1000));
+    setBusy(true, `Combining document evidence… (${aggregationElapsed} elapsed)`);
   } else if (Date.now() - state.generationLastChunkAt >= 8000) {
     setBusy(true, session.phase === "waiting"
       ? `Waiting for ${backendLabel} — no model output yet (${elapsed})`
@@ -2185,7 +2226,7 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
     // Associate the job with the acknowledged prompt, including prepared
     // attachments. Never publish progress for an unsaved draft or a new revision.
     if (state.activeSavedChat) requestBody.savedChat = state.activeSavedChat;
-    if (documentContext.mode === "analysis" && state.activeSavedChat) requestBody.documentAnalysis = { mode: "all" };
+    if (documentContext.mode === "analysis" && state.activeSavedChat) requestBody.documentAnalysis = { mode: documentContext.cachedOnly ? "cached" : "all" };
     if (state.recovery) rememberRecovery({ jobId, stage: renderOutput ? "main" : "final", accepted: false });
   }
   if (renderOutput && requestBody) {
@@ -2411,8 +2452,9 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
       }
       offset = update.offset;
       state.activeJobOffset = offset;
+      if (state.generationSession) state.generationSession.documentQueued = update.documentActivity?.queued === true;
       if (update.documentProgress && isValidDocumentAnalysisProgress(update.documentProgress)) {
-        if (state.generationSession) state.generationSession.documentProgress = update.documentProgress;
+        updateDocumentProgress(update.documentProgress, update.documentActivity);
         if (["complete", "partial"].includes(update.documentProgress.phase)) documentAnalysis = update.documentProgress;
       }
       if (update.status === "canceled") {
@@ -2430,11 +2472,13 @@ async function streamChat(model, messages, thinkValue, documentContext = {}, ren
         scrollMessagesToBottom();
       }
       if (update.status === "failed") {
-        throw publicError(
+        const error = publicError(
           update.error || "The model request failed.",
           update.error || "The model request failed.",
           update.requestId, update.ollamaError, update.upstreamStatus
         );
+        error.canUsePartial = update.canUsePartial === true;
+        throw error;
       }
       if (update.status === "complete") break;
       await waitForNextPoll();
@@ -2533,7 +2577,7 @@ async function sendChat() {
   await runChat();
 }
 
-async function runChat(recovered) {
+async function runChat(recovered, cachedOnly = false) {
   if (state.pendingConversationSummary) {
     showError("Save the chat first.", "Use Retry saving to save the current transcript.");
     return;
@@ -2592,6 +2636,12 @@ async function runChat(recovered) {
     && failed.images.length === state.images.length && failed.images.every((image, index) => image === state.images[index])
     && failed.pdfs.length === pendingPdfs.length && failed.pdfs.every((pdf, index) => pdf === pendingPdfs[index]);
   const reuseSubmission = resumingSavedSubmission || retryingSavedSubmission;
+  // Partial synthesis must refer to the exact saved task whose extraction
+  // failed. Editing a draft requires a normal extraction for the new query.
+  if (cachedOnly && !retryingSavedSubmission) {
+    showError("The draft has changed.", "Send the updated request to extract evidence for the new question.");
+    return;
+  }
   const userMessage = reuseSubmission ? lastMessage : { role: "user", content: userContent };
   if (!reuseSubmission && directAttachments.length) userMessage.images = directAttachments;
   const submission = { message: userMessage, images: [...state.images], pdfs: pendingPdfs };
@@ -2735,6 +2785,7 @@ async function runChat(recovered) {
 
     const documentContext = {
       mode: availableDocuments.size && state.activeSavedChat ? "analysis" : "context",
+      cachedOnly: recovered?.turn.cachedOnly === true || cachedOnly,
       currentDocumentIds,
       query: userContent,
       includeImages: recovered?.turn.includeImages ?? supportsVision(info, model),
@@ -2744,7 +2795,7 @@ async function runChat(recovered) {
       // Recover from the revision that already includes the submitted message.
       // A concurrent edit must still conflict when the answer is saved.
       await writeRecoveryPiece("turn", {
-        draftText, model, thinkValue, includeImages: documentContext.includeImages,
+        draftText, model, thinkValue, includeImages: documentContext.includeImages, cachedOnly: documentContext.cachedOnly,
         submitted: true, summary: state.activeConversation, threadId: state.threadId,
         history: state.history, documents: state.documents,
         images: state.images, pdfs: pendingPdfs, inference: state.activeInference,
@@ -2852,7 +2903,7 @@ async function runChat(recovered) {
         : "An internal or connection error interrupted the request.");
     const hint = publicMessage.toLowerCase().includes("multimodal")
       ? imageSupportHint(model)
-      : `${publicMessage} Your message and attachments are ready to send again.`;
+      : `${publicMessage} Your message and attachments are ready to send again.${error.canUsePartial ? " Use available PDF evidence to continue with incomplete document coverage." : ""}`;
     const referenceId = error.referenceId || requestId;
 
     el("prompt").value = draftText;
@@ -2891,6 +2942,7 @@ async function runChat(recovered) {
       : hint, {
       referenceId,
       retry: true,
+      canUsePartial: error.canUsePartial === true,
       needsModelRefresh: error.needsModelRefresh,
       ollamaError: error.ollamaError,
       upstreamStatus: backendLabel === "Ollama" ? error.upstreamStatus : undefined,

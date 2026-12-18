@@ -139,7 +139,7 @@ async function* llamaRecords(body) {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const parser = new SseParser();
-  let finished = false;
+  let finishReason;
   try {
     for (;;) {
       const { value, done } = await reader.read();
@@ -147,8 +147,10 @@ async function* llamaRecords(body) {
         if (event === "[DONE]") {
           // EOF or a finish chunk alone can be a broken connection. Publish the
           // durable completion only after both protocol terminal signals agree.
-          if (!finished) throw new Error("missing_finish");
-          yield Buffer.from(JSON.stringify({ done: true }) + "\n");
+          if (!finishReason) throw new Error("missing_finish");
+          // Extraction must distinguish a normal completion from a token
+          // cutoff, even when the truncated output happens to be valid JSON.
+          yield Buffer.from(JSON.stringify({ done: true, ...(finishReason === "length" && { done_reason: "length" }) }) + "\n");
           return;
         }
         const record = JSON.parse(event);
@@ -161,7 +163,7 @@ async function* llamaRecords(body) {
         if (record.choices.length !== 1) throw new Error("multiple_choices");
         const choice = record.choices[0];
         const delta = choice.delta;
-        if (finished || !delta || typeof delta !== "object" || Array.isArray(delta) || delta.tool_calls || delta.function_call
+        if (finishReason || !delta || typeof delta !== "object" || Array.isArray(delta) || delta.tool_calls || delta.function_call
           || (choice.index !== undefined && choice.index !== 0)
           || (delta.role !== undefined && delta.role !== "assistant")) throw new Error("invalid_delta");
         for (const field of ["content", "reasoning_content"]) {
@@ -169,7 +171,7 @@ async function* llamaRecords(body) {
         }
         if (choice.finish_reason != null) {
           if (!["stop", "length"].includes(choice.finish_reason)) throw new Error("unsupported_finish");
-          finished = true;
+          finishReason = choice.finish_reason;
         }
         yield Buffer.from(JSON.stringify({ message: { role: "assistant", content: delta.content || "", thinking: delta.reasoning_content || "" }, done: false }) + "\n");
       }

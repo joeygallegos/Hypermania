@@ -41,7 +41,10 @@ function createInferenceTurns({ configuration, isActive, now = Date.now, limit =
         info = { capabilities: [], capabilitiesKnown: false };
       }
       const capabilities = Array.isArray(info.capabilities) ? info.capabilities.filter((item) => typeof item === "string") : [];
+      const metadata = info.model_info;
+      const contextLimit = metadata?.[`${metadata["general.architecture"]}.context_length`];
       turn.snapshot = Object.freeze({ backend: config.value.backend, endpoint: endpoint(config.value), model,
+        ...(Number.isSafeInteger(contextLimit) && contextLimit > 0 && { contextLimit }),
         capabilities: Object.freeze([...capabilities]), capabilitiesKnown: info.capabilitiesKnown !== false, revision: config.revision });
     })();
     try { await turn.pending; turn.pending = null; return get(id); }

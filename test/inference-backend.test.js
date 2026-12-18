@@ -96,4 +96,5 @@ test("a complete stream closes a still-open upstream and a length finish remains
   for await (const record of llamaRecords(stream)) records.push(JSON.parse(record.toString()));
   assert.equal(cancelled, true);
   assert.equal(records.at(-1).done, true);
+  assert.equal(records.at(-1).done_reason, "length");
 });

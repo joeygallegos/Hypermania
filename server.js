@@ -12,7 +12,7 @@ const { Readable } = require("stream");
 const { readOllamaError } = require("./ollama-error-response");
 const { normalizeOllamaError } = require("./public/ollama-errors");
 const inferenceBackend = require("./inference-backend");
-const { analyzeDocuments } = require("./document-analysis");
+const { analyzeDocuments, acquireDocumentSlot } = require("./document-analysis");
 const { calculateDocumentEvidence, renderCalculationReport } = require("./document-calculations");
 const { createDiagnostics, openCanonicalFile } = require("./diagnostics");
 
@@ -855,6 +855,7 @@ async function runChatJob(job, body)
   // the Ollama stream here lets clients reconnect without starting a second
   // generation or losing chunks produced while the tab was in the background.
   let reader;
+  let releaseDocumentSlot;
   let failure = "transport_error";
   const controller = job.controller;
   const attempt = diagnostics.enabled && job.inference?.backend !== "llama.cpp"
@@ -879,16 +880,22 @@ async function runChatJob(job, body)
       : requestOllama;
     let payload;
     if (job.documentRecord) {
+      // Keep the slot until final synthesis has released its upstream stream.
+      // A queued Stop aborts the wait as well as an active extraction.
+      releaseDocumentSlot=await acquireDocumentSlot({record:job.documentRecord,inference:job.inference,signal:controller.signal,
+        onQueued:()=>{job.documentActivity={queued:true};}});
       payload = await analyzeDocuments({record:job.documentRecord,payload:JSON.parse(body.toString("utf8")),inference:job.inference,
-        storage:handleStorage,signal:controller.signal,calculateEvidence:calculateDocumentEvidence,renderCalculation:renderCalculationReport,progress:(value)=>{job.documentProgress=value;},
+        storage:handleStorage,signal:controller.signal,calculateEvidence:calculateDocumentEvidence,renderCalculation:renderCalculationReport,
+        mode:job.documentMode,progress:(value,activity)=>{job.documentProgress=value;job.documentActivity=activity;},
+        onBatchFailure:(reason,activity)=>appendLogSafely({source:"chat_job",event:"document_batch_failed",requestId:job.requestId,threadId:job.threadId,jobId:job.id,reason,...activity}),
         request:async (input,stage,batchSignal=controller.signal)=>{
           const batchAttempt = attempt ? {...attempt,stage} : undefined;
           if (batchAttempt) job.diagnosticAttempt=batchAttempt;
           try {
             const response = await inferenceBackend.requestChat(job.inference,input,batchSignal,batchAttempt
               ? (target, upstreamBody, signal, base)=>requestTrackedOllama(target,upstreamBody,signal,base,batchAttempt) : requestOllama);
-            return {response,finish:(status)=>finishOllamaAttempt(batchAttempt,status)};
-          } catch(error) { await finishOllamaAttempt(batchAttempt,controller.signal.aborted?"canceled":"failed"); throw error; }
+            return {response,finish:(status,reason)=>finishOllamaAttempt(batchAttempt,status,reason)};
+          } catch(error) { await finishOllamaAttempt(batchAttempt,controller.signal.aborted?"canceled":"failed",controller.signal.aborted?undefined:batchSignal.aborted?"extraction_timeout":"transport_error"); throw error; }
         }});
       job.documentRecord = undefined;
       job.diagnosticAttempt=attempt;
@@ -951,6 +958,7 @@ async function runChatJob(job, body)
     if (job.status !== "canceled")
     {
       job.status = "failed";
+      job.canUsePartial = error.code === "DOCUMENT_ANALYSIS" && error.canUsePartial === true;
       job.error = job.timedOut
         ? "The model request exceeded the 30-minute response limit."
         : error.code === "INFERENCE_CONFIG_UNAVAILABLE" ? error.message
@@ -964,6 +972,7 @@ async function runChatJob(job, body)
         : error.code === "INFERENCE_CONFIG_UNAVAILABLE" ? "inference_config_unavailable"
           : error.code === "LLAMA_STREAM_ERROR" ? "upstream_stream_error"
             : error.code === "INFERENCE_INPUT" ? "invalid_inference_input"
+              : error.code === "DOCUMENT_ANALYSIS" ? "document_analysis_incomplete"
               : error.code === "CHAT_RESPONSE_LIMIT" ? "response_limit"
           : error.code === "OLLAMA_STREAM_ERROR" ? "upstream_stream_error" : failure;
     }
@@ -974,6 +983,7 @@ async function runChatJob(job, body)
   } finally
   {
     clearTimeout(timeout);
+    if (releaseDocumentSlot) releaseDocumentSlot();
     if (job.documentRecord) job.documentRecord=undefined;
     if (reader) reader.releaseLock();
     job.controller = null;
@@ -1032,7 +1042,7 @@ async function handleChatJobs(req, res)
       || (payload.turnId !== undefined && (typeof payload.turnId !== "string" || !TRACE_ID_PATTERN.test(payload.turnId)))
       || (payload.jobId !== undefined && (typeof payload.jobId !== "string" || !TRACE_ID_PATTERN.test(payload.jobId)))
       || (payload.documentAnalysis !== undefined && (!payload.documentAnalysis || Object.keys(payload.documentAnalysis).length !== 1
-        || payload.documentAnalysis.mode !== "all" || !payload.savedChat))
+        || !["all","cached"].includes(payload.documentAnalysis.mode) || !payload.savedChat))
       || (payload.savedChat !== undefined && (typeof payload.savedChat?.id !== "string"
         || !/^[\w-]{1,128}$/.test(payload.savedChat.id) || !Number.isSafeInteger(payload.savedChat.revision) || payload.savedChat.revision < 1)))
     {
@@ -1043,7 +1053,7 @@ async function handleChatJobs(req, res)
     const keepWorking = payload.keepWorking === true;
     const turnId = payload.turnId;
     const savedChat = payload.savedChat && { id: payload.savedChat.id, revision: payload.savedChat.revision };
-    const documentAnalysis=Boolean(payload.documentAnalysis);
+    const documentMode=payload.documentAnalysis?.mode;
     if (savedChat && (!handleStorage.isSameOrigin(req) || req.headers["content-type"]?.split(";")[0] !== "application/json"))
     {
       sendError(res, 403, "Shared progress requires a same-origin JSON request.", trace.requestId);
@@ -1060,7 +1070,7 @@ async function handleChatJobs(req, res)
     // Store a fixed-size identity, not another copy of a potentially large PDF
     // prompt. A retry may recover an acknowledged-or-lost creation safely.
     const fingerprint = createHash("sha256").update(modelBody).update(String(keepWorking)).update(turnId || "")
-      .update(savedChat ? `${savedChat.id}:${savedChat.revision}` : "").update(documentAnalysis ? ":documents" : "").digest("hex");
+      .update(savedChat ? `${savedChat.id}:${savedChat.revision}` : "").update(documentMode ? `:documents:${documentMode}` : "").digest("hex");
     const existing = chatJobs.get(id);
     if (existing)
     {
@@ -1118,8 +1128,9 @@ async function handleChatJobs(req, res)
         job.inference = { backend: "ollama", endpoint: config.value.ollamaBase, model: payload.model, capabilities: [] };
       } catch (error) { job.inferenceError = error.message; }
     }
-    if (documentAnalysis) {
+    if (documentMode) {
       if (!job.inference || !turnId) { sendError(res,400,"Document analysis requires an active model turn.",trace.requestId); return; }
+      job.documentMode=documentMode;
       try { job.documentRecord=handleStorage.documentAnalysisConversation(savedChat.id,savedChat.revision); }
       catch(error) { sendError(res,error.status || 409,"Saved document context is no longer available. Reload the conversation.",trace.requestId); return; }
     }
@@ -1176,6 +1187,8 @@ async function handleChatJobs(req, res)
     data: job.data.slice(offset),
     requestId: job.requestId,
     ...(job.documentProgress ? { documentProgress: job.documentProgress } : {}),
+    ...(job.documentActivity ? { documentActivity: job.documentActivity } : {}),
+    ...(job.status === "failed" && job.canUsePartial ? {canUsePartial:true} : {}),
     ...(job.inference?.backend === "llama.cpp" ? { backend: "llama.cpp" } : {}),
     ...(job.error ? { error: job.error } : {}),
     ...(job.status === "failed" && job.upstreamStatus ? { upstreamStatus: job.upstreamStatus } : {}),

@@ -52,6 +52,37 @@ test("waiting keeps time since model output even when health checks succeed", as
   assert.equal(h.label(), "Waiting for Ollama — no model output yet (1h29m13s)");
 });
 
+test("PDF analysis shows failed batch progress and time since the last batch update", async () => {
+  const h = harness();
+  h.context.beginGenerationMonitor();
+  const progress = { phase: "extracting", totalBatches: 65, completedBatches: 0, failedBatches: 0,
+    totalDocuments: 11, completedDocuments: 0, sourcePages: 87, processedPages: 0 };
+  h.context.updateDocumentProgress(progress);
+  h.advance(600000);
+  // Polling the same snapshot must not mask a long-running batch.
+  h.context.updateDocumentProgress({ ...progress });
+  await h.tick();
+  assert.equal(h.label(), "Analyzing PDFs — 0/65 batches attempted, 0/11 documents complete (10m0s since last batch update)");
+
+  h.context.updateDocumentProgress({ ...progress, failedBatches: 2 });
+  h.advance(5000);
+  await h.tick();
+  assert.equal(h.label(), "Analyzing PDFs — 2/65 batches attempted, 0 complete, 2 failed, 0/11 documents complete (5s since last batch update)");
+
+  h.context.updateDocumentProgress({ ...progress, failedBatches: 2 }, {documentIndex:1,totalDocuments:11,batchIndex:3,totalDocumentBatches:6});
+  await h.tick();
+  assert.match(h.label(), /PDF 1\/11, batch 3\/6/);
+
+  h.context.updateDocumentProgress({ ...progress, completedBatches: 63, failedBatches: 2, completedDocuments: 10 });
+  await h.tick();
+  assert.match(h.label(), /65\/65 batches attempted, 63 complete, 2 failed, 10\/11 documents complete/);
+
+  h.context.updateDocumentProgress({ ...progress, phase: "aggregating", completedBatches: 63, failedBatches: 2, completedDocuments: 10 });
+  h.advance(13000);
+  await h.tick();
+  assert.equal(h.label(), "Combining document evidence… (13s elapsed)");
+});
+
 test("thinking and answer phases survive silence and reset between sends", async () => {
   const h = harness();
   h.context.beginGenerationMonitor();
